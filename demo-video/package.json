@@ -1,0 +1,22 @@
+{
+  "name": "feature-film",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "check": "tsc --noEmit -p .",
+    "preview": "remotion render src/index.ts Film out/preview.mp4 --scale=0.5",
+    "render": "remotion render src/index.ts Film out/film.mp4"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.380",
+    "@remotion/media-utils": "4.0.380",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "remotion": "4.0.380"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3",
+    "@types/react": "19.1.0"
+  }
+}

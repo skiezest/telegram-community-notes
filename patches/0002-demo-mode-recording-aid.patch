@@ -1,0 +1,444 @@
+From 1eb88589f84b8dc92157bd0c36d904211e063405 Mon Sep 17 00:00:00 2001
+From: skiezest <skiezest@gmail.com>
+Date: Sun, 13 Dec 2026 01:27:51 +0100
+Subject: [PATCH] Community Notes demo mode (recording aid)
+
+TG_DEMO_NOTES=1, on top of Hidden Messages' demo mode: seeds the made-up channel Pigeon Post with a noted post and a Community Notes bot that announces it; TG_DEMO_THEME=skyblue. Not meant for upstream.
+---
+ .../Peers/UpdateCachedPeerData.swift          |   4 +
+ .../Sources/Utils/LocalDemoPeers.swift        |   6 +
+ .../TelegramUI/Sources/AppDelegate.swift      |   6 +
+ .../Sources/CommunityNotesDemoMode.swift      | 313 ++++++++++++++++++
+ .../Sources/HiddenMessagesDemoMode.swift      |  18 +-
+ 5 files changed, 344 insertions(+), 3 deletions(-)
+ create mode 100644 submodules/TelegramCore/Sources/Utils/LocalDemoPeers.swift
+ create mode 100644 submodules/TelegramUI/Sources/CommunityNotesDemoMode.swift
+
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Peers/UpdateCachedPeerData.swift b/submodules/TelegramCore/Sources/TelegramEngine/Peers/UpdateCachedPeerData.swift
+index 9f545455..63d3ce1b 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Peers/UpdateCachedPeerData.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Peers/UpdateCachedPeerData.swift
+@@ -1034,6 +1034,10 @@ func _internal_fetchAndUpdateCachedPeerData(accountPeerId: PeerId, peerId rawPee
+                                     }
+                             }
+                         } else {
++                            // DEMO-ONLY: a channel seeded for a recording keeps its local data.
++                            if localDemoPeerIds.contains(peerId) {
++                                return true
++                            }
+                             transaction.updatePeerCachedData(peerIds: [peerId], update: { _, _ in
+                                 if maybePeer is TelegramCommunity {
+                                     return CachedCommunityData()
+diff --git a/submodules/TelegramCore/Sources/Utils/LocalDemoPeers.swift b/submodules/TelegramCore/Sources/Utils/LocalDemoPeers.swift
+new file mode 100644
+index 00000000..fed8db87
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/Utils/LocalDemoPeers.swift
+@@ -0,0 +1,6 @@
++// LOCAL RECORDING AID — not part of the Community Notes patch.
++import Postbox
++
++/// Peers a recording seeded into the local database only. The server has never heard of them, so its "invalid" answers
++/// must not mark them inaccessible. Set once at launch, before any chat opens.
++public var localDemoPeerIds = Set<PeerId>()
+diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
+index c08f5bf3..e151d1cb 100644
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -350,6 +350,12 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             |> mapToSignal { context -> Signal<PeerId, NoError> in
+                 HiddenMessagesDemoMode.applyTheme(context: context.context)
+                 return HiddenMessagesDemoMode.seed(context: context.context)
++                |> mapToSignal { peerId -> Signal<PeerId, NoError> in
++                    if CommunityNotesDemoMode.isEnabled {
++                        return CommunityNotesDemoMode.seed(context: context.context)
++                    }
++                    return .single(peerId)
++                }
+             }
+             |> deliverOnMainQueue).start(next: { [weak self] peerId in
+                 self?.openChatWhenReady(accountId: nil, peerId: peerId, threadId: nil, storyId: nil)
+diff --git a/submodules/TelegramUI/Sources/CommunityNotesDemoMode.swift b/submodules/TelegramUI/Sources/CommunityNotesDemoMode.swift
+new file mode 100644
+index 00000000..18ae80f7
+--- /dev/null
++++ b/submodules/TelegramUI/Sources/CommunityNotesDemoMode.swift
+@@ -0,0 +1,313 @@
++// LOCAL RECORDING AID — not part of the Community Notes patch.
++// Launch with SIMCTL_CHILD_TG_DEMO=1 SIMCTL_CHILD_TG_DEMO_NOTES=1 to seed a fictional channel into the local database
++// only (nothing is sent), with one post that already has a note, and a Community Notes bot whose chat opens first: it
++// tells you that a post you reacted to got a note, and forwards the post. A note you add to its newest post
++// gathers simulated ratings and goes live a few seconds later, as it would once readers rated it.
++import Foundation
++import UIKit
++import SwiftSignalKit
++import Postbox
++import TelegramCore
++import AccountContext
++import Display
++import CommunityNotes
++
++enum CommunityNotesDemoMode {
++    static var isEnabled: Bool {
++        return ProcessInfo.processInfo.environment["TG_DEMO_NOTES"] != nil
++    }
++
++    static let channelId = PeerId(namespace: Namespaces.Peer.CloudChannel, id: PeerId.Id._internalFromInt64Value(9_100_000_030))
++    static let botId = PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(9_100_000_031))
++    /// The post that has a note, and that you reacted to.
++    private static let notedPostIndex = 2
++
++    /// The bot's picture: the sheet's mark, white on Telegram blue, as official accounts are. Drawn here, so no asset is involved.
++    /// The demo note's writer, as readers know them (on the rating sheet): an alias.
++    private static let noteAuthorAlias = "Calm Otter"
++    private static let noteAuthorEmoji = "🦦"
++
++    private static func botAvatarPath() -> String? {
++        let size = CGSize(width: 640.0, height: 640.0)
++        // One point per pixel, 8 bits per channel: the avatar decoder misreads the renderer's default wide-colour output.
++        let format = UIGraphicsImageRendererFormat()
++        format.scale = 1.0
++        format.preferredRange = .standard
++        format.opaque = true
++        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
++            let colors = [UIColor(rgb: 0x6fc3f7).cgColor, UIColor(rgb: 0x2a8de0).cgColor] as CFArray
++            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0]) {
++                context.cgContext.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
++            }
++            // Community Notes' mark, in white, its drawing centred (the grid's content sits a little right of and above
++            // its middle).
++            let side = size.width * 0.62
++            context.cgContext.translateBy(x: size.width * 0.19, y: size.width * 0.18)
++            CommunityNotesIcon.draw(in: context.cgContext, side: side, color: .white)
++        }
++        let path = NSTemporaryDirectory() + "community-notes-bot-pen.jpg"
++        guard let data = image.jpegData(compressionQuality: 0.92), (try? data.write(to: URL(fileURLWithPath: path))) != nil else {
++            return nil
++        }
++        return path
++    }
++
++    private struct Post {
++        let daysAgo: Int32
++        let time: Int32
++        let text: String
++        let views: Int
++        let note: String?
++    }
++
++    private static let posts: [Post] = [
++        Post(daysAgo: 2, time: 815, text: "📰 Good morning from Pigeon Post! Today's forecast: sunny, with a 100% chance of pigeons.", views: 812_000, note: nil),
++        Post(daysAgo: 1, time: 1240, text: "🐙 Octopuses have three hearts and blue blood. We checked. Twice.", views: 1_130_000, note: nil),
++        Post(daysAgo: 0, time: 912, text: "🚨 BREAKING: Tuesday will be removed from the calendar next year to save time. Experts say nobody will miss it.", views: 2_400_000, note: "No day is being removed. The calendar isn't changing: the only planned change to timekeeping is to stop adding leap seconds by 2035. Source: bipm.org"),
++        Post(daysAgo: 0, time: 1040, text: "🐠 Science corner: goldfish only remember the last 3 seconds. That's why they never get bored in their bowl!", views: 1_640_000, note: nil)
++    ]
++
++    /// The newest post: the one the recording adds a note to.
++    static var newestPostId: MessageId {
++        return MessageId(peerId: channelId, namespace: Namespaces.Message.Cloud, id: Int32(posts.count))
++    }
++
++    static func seed(context: AccountContext) -> Signal<PeerId, NoError> {
++        let channelId = self.channelId
++
++        var calendar = Calendar(identifier: .gregorian)
++        calendar.timeZone = TimeZone.current
++        let startOfToday = Int32(calendar.startOfDay(for: Date()).timeIntervalSince1970)
++
++        var photo: [TelegramMediaImageRepresentation] = []
++        if let avatar = HiddenMessagesDemoMode.storeLocalImage(context: context, envKey: "TG_DEMO_CHANNEL_AVATAR", fileId: 9_100_000_030_004) {
++            photo.append(avatar)
++        }
++
++        var messages: [StoreMessage] = []
++        for (index, post) in posts.enumerated() {
++            var attributes: [MessageAttribute] = [ViewCountMessageAttribute(count: post.views)]
++            if index == notedPostIndex {
++                // Your 👍 is the interaction the bot's notice is about.
++                attributes.append(ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [
++                    MessageReaction(value: .builtin("👍"), count: 18_412, chosenOrder: 0),
++                    MessageReaction(value: .builtin("😁"), count: 9_230, chosenOrder: nil),
++                    MessageReaction(value: .builtin("🤯"), count: 4_105, chosenOrder: nil)
++                ], recentPeers: [], topPeers: []))
++            }
++            if let note = post.note {
++                // The writer, by alias: a top writer with a long record.
++                let noteAuthor = CommunityNoteMessageAttribute.Author(alias: noteAuthorAlias, emoji: noteAuthorEmoji, colorIndex: 4, noteCount: 212, helpfulPercent: 78, sinceDate: 1_741_000_000, isTopWriter: true)
++                var entities: [MessageTextEntity] = []
++                let range = (note as NSString).range(of: "bipm.org")
++                if range.location != NSNotFound {
++                    entities.append(MessageTextEntity(range: range.location ..< range.location + range.length, type: .Url))
++                }
++                attributes.append(CommunityNoteMessageAttribute(text: note, entities: entities, status: .shown, isOwn: false, rating: .none, helpfulCount: 214, requiredCount: communityNoteRequiredRatings, author: noteAuthor))
++            }
++            messages.append(StoreMessage(
++                id: MessageId(peerId: channelId, namespace: Namespaces.Message.Cloud, id: Int32(index + 1)),
++                customStableId: nil,
++                globallyUniqueId: nil,
++                groupingKey: nil,
++                threadId: nil,
++                timestamp: startOfToday - post.daysAgo * 24 * 60 * 60 + (post.time / 100) * 3600 + (post.time % 100) * 60,
++                flags: [.Incoming],
++                tags: [],
++                globalTags: [],
++                localTags: [],
++                forwardInfo: nil,
++                authorId: channelId,
++                text: post.text,
++                attributes: attributes,
++                media: []
++            ))
++        }
++        let maxId = Int32(posts.count)
++
++        // The bot's notice, linking to the post: its preview (the channel, the post's text) opens the channel at it.
++        let botId = self.botId
++        let notedPost = messages[notedPostIndex]
++        let noticeTitle = "A post you reacted to got a Community Note"
++        let linkText = "a Pigeon Post story"
++        let noteText = posts[notedPostIndex].note ?? ""
++        let noticeText = noticeTitle + "\n\nReaders added context to " + linkText + ":\n" + noteText + "\nDoes the note help? Rate it on the post."
++        // A private post link: it resolves from the local channel and message, with no lookup by name.
++        let postUrl = "https://t.me/c/\(channelId.id._internalGetInt64Value())/\(notedPostIndex + 1)"
++        let linkRange = (noticeText as NSString).range(of: linkText)
++        let quoteRange = (noticeText as NSString).range(of: noteText)
++        let sourceRange = (noticeText as NSString).range(of: "bipm.org")
++        let preview = TelegramMediaWebpage(
++            webpageId: MediaId(namespace: Namespaces.Media.LocalWebpage, id: 9_100_000_031_101),
++            content: .Loaded(TelegramMediaWebpageLoadedContent(
++                url: postUrl,
++                displayUrl: "t.me/pigeonpost/\(notedPostIndex + 1)",
++                hash: 0,
++                type: "telegram_message",
++                websiteName: "Telegram",
++                title: "Pigeon Post",
++                text: notedPost.text,
++                embedUrl: nil,
++                embedType: nil,
++                embedSize: nil,
++                duration: nil,
++                author: nil,
++                isMediaLargeByDefault: false,
++                imageIsVideoCover: false,
++                image: photo.isEmpty ? nil : TelegramMediaImage(imageId: MediaId(namespace: Namespaces.Media.LocalImage, id: 9_100_000_031_102), representations: photo, immediateThumbnailData: nil, reference: nil, partialReference: nil, flags: []),
++                file: nil,
++                story: nil,
++                attributes: [],
++                instantPage: nil
++            ))
++        )
++        // Just after the channel's newest post, so the notice is the newest chat.
++        let botTimestamp = messages[messages.count - 1].timestamp + 8 * 60
++        let botMessages: [StoreMessage] = [
++            StoreMessage(
++                id: MessageId(peerId: botId, namespace: Namespaces.Message.Cloud, id: 1),
++                customStableId: nil,
++                globallyUniqueId: nil,
++                groupingKey: nil,
++                threadId: nil,
++                timestamp: botTimestamp,
++                flags: [.Incoming],
++                tags: [],
++                globalTags: [],
++                localTags: [],
++                forwardInfo: nil,
++                authorId: botId,
++                text: noticeText,
++                attributes: [TextEntitiesMessageAttribute(entities: [
++                    MessageTextEntity(range: 0 ..< (noticeTitle as NSString).length, type: .Bold),
++                    MessageTextEntity(range: linkRange.location ..< linkRange.location + linkRange.length, type: .TextUrl(url: postUrl)),
++                    MessageTextEntity(range: quoteRange.location ..< quoteRange.location + quoteRange.length, type: .BlockQuote(isCollapsed: false)),
++                    MessageTextEntity(range: sourceRange.location ..< sourceRange.location + sourceRange.length, type: .Url)
++                ])],
++                media: [preview]
++            )
++        ]
++        var botPhoto: [TelegramMediaImageRepresentation] = []
++        if let path = botAvatarPath(), let avatar = HiddenMessagesDemoMode.storeLocalImage(context: context, path: path, fileId: 9_100_000_031_006) {
++            botPhoto.append(avatar)
++        }
++
++        return context.account.postbox.transaction { transaction -> PeerId in
++            let channel = TelegramChannel(
++                id: channelId,
++                accessHash: .personal(0x5EED_0030),
++                title: "Pigeon Post",
++                username: nil,
++                photo: photo,
++                creationDate: startOfToday - 400 * 24 * 60 * 60,
++                version: 0,
++                participationStatus: .member,
++                info: .broadcast(TelegramChannelBroadcastInfo(flags: [])),
++                flags: [],
++                restrictionInfo: nil,
++                adminRights: nil,
++                bannedRights: nil,
++                defaultBannedRights: nil,
++                usernames: [],
++                storiesHidden: nil,
++                nameColor: nil,
++                backgroundEmojiId: nil,
++                profileColor: nil,
++                profileBackgroundEmojiId: nil,
++                emojiStatus: nil,
++                approximateBoostLevel: nil,
++                subscriptionUntilDate: nil,
++                verificationIconFileId: nil,
++                sendPaidMessageStars: nil,
++                linkedMonoforumId: nil
++            )
++            transaction.updatePeersInternal([channel], update: { _, updated in updated })
++            transaction.updatePeerCachedData(peerIds: [channelId], update: { _, current in
++                return ((current as? CachedChannelData) ?? CachedChannelData()).withUpdatedIsNotAccessible(false)
++            })
++
++            transaction.deleteMessages((1 ... 50).map { MessageId(peerId: channelId, namespace: Namespaces.Message.Cloud, id: Int32($0)) }, forEachMedia: nil)
++            transaction.setMessageHistoryAnchor(peerId: channelId, namespace: Namespaces.Message.Cloud, anchor: .id(maxId))
++            let _ = transaction.addMessages(messages, location: .Random)
++            transaction.removeHole(peerId: channelId, threadId: nil, namespace: Namespaces.Message.Cloud, space: .everywhere, range: 1 ... Int32.max)
++            transaction.resetIncomingReadStates([channelId: [Namespaces.Message.Cloud: .idBased(maxIncomingReadId: maxId, maxOutgoingReadId: maxId, maxKnownId: maxId, count: 0, markedUnread: false)]])
++            transaction.updatePeerChatListInclusion(channelId, inclusion: .ifHasMessagesOrOneOf(groupId: .root, pinningIndex: nil, minTimestamp: nil))
++            transaction.updateCurrentPeerNotificationSettings([channelId: TelegramPeerNotificationSettings.defaultSettings])
++
++            let bot = TelegramUser(
++                id: botId,
++                accessHash: .personal(0x5EED_0031),
++                firstName: "Community Notes",
++                lastName: nil,
++                username: nil,
++                phone: nil,
++                photo: botPhoto,
++                botInfo: BotUserInfo(flags: [], inlinePlaceholder: nil),
++                restrictionInfo: nil,
++                flags: [.isVerified],
++                emojiStatus: nil,
++                usernames: [],
++                storiesHidden: nil,
++                nameColor: .preset(.blue), // its quotes and link previews in Telegram blue, as its picture
++                backgroundEmojiId: nil,
++                profileColor: nil,
++                profileBackgroundEmojiId: nil,
++                subscriberCount: nil,
++                verificationIconFileId: nil
++            )
++            transaction.updatePeersInternal([bot], update: { _, updated in updated })
++            transaction.updatePeerCachedData(peerIds: [botId], update: { _, current in
++                return ((current as? CachedUserData) ?? CachedUserData())
++                    .withUpdatedBusinessIntro(nil)
++                    .withUpdatedPeerStatusSettings(PeerStatusSettings())
++            })
++            let botMaxId = Int32(botMessages.count)
++            transaction.deleteMessages((1 ... 50).map { MessageId(peerId: botId, namespace: Namespaces.Message.Cloud, id: Int32($0)) }, forEachMedia: nil)
++            transaction.setMessageHistoryAnchor(peerId: botId, namespace: Namespaces.Message.Cloud, anchor: .id(botMaxId))
++            let _ = transaction.addMessages(botMessages, location: .Random)
++            transaction.removeHole(peerId: botId, threadId: nil, namespace: Namespaces.Message.Cloud, space: .everywhere, range: 1 ... Int32.max)
++            transaction.resetIncomingReadStates([botId: [Namespaces.Message.Cloud: .idBased(maxIncomingReadId: botMaxId, maxOutgoingReadId: botMaxId, maxKnownId: botMaxId, count: 0, markedUnread: false)]])
++            transaction.updatePeerChatListInclusion(botId, inclusion: .ifHasMessagesOrOneOf(groupId: .root, pinningIndex: nil, minTimestamp: nil))
++            transaction.updateCurrentPeerNotificationSettings([botId: TelegramPeerNotificationSettings.defaultSettings])
++            return botId
++        }
++        |> afterCompleted {
++            startSimulatedRatings(context: context)
++        }
++    }
++
++    private static var ratingsDisposable: Disposable?
++    private static var isRating = false
++
++    /// When your note on the newest post appears, readers "rate" it: the count climbs to the threshold, then it goes live.
++    private static func startSimulatedRatings(context: AccountContext) {
++        let messageId = self.newestPostId
++        ratingsDisposable?.dispose()
++        ratingsDisposable = (context.engine.data.subscribe(TelegramEngine.EngineData.Item.Messages.Message(id: messageId))
++        |> deliverOnMainQueue).startStrict(next: { message in
++            guard let note = message?._asMessage().communityNoteAttribute else {
++                isRating = false
++                return
++            }
++            guard note.isOwn, note.status == .needsRatings, note.helpfulCount == 0, !isRating else {
++                return
++            }
++            isRating = true
++            let required = note.requiredCount
++            let steps: [Int32] = [2, 5, 8, 11, 14, 16, 18, 19, required]
++            let start = 1.4
++            for (index, count) in steps.enumerated() {
++                DispatchQueue.main.asyncAfter(deadline: .now() + start + Double(index) * 0.22) {
++                    let _ = context.engine.messages.updateCommunityNote(messageId: messageId, { current in
++                        return current?.withUpdatedProgress(helpfulCount: count, status: .needsRatings)
++                    }).startStandalone()
++                }
++            }
++            DispatchQueue.main.asyncAfter(deadline: .now() + start + Double(steps.count) * 0.22 + 0.5) {
++                let _ = context.engine.messages.updateCommunityNote(messageId: messageId, { current in
++                    return current?.withUpdatedProgress(helpfulCount: required, status: .shown)
++                }).startStandalone()
++            }
++        })
++    }
++}
+diff --git a/submodules/TelegramUI/Sources/HiddenMessagesDemoMode.swift b/submodules/TelegramUI/Sources/HiddenMessagesDemoMode.swift
+index 1b29efae..15da6136 100644
+--- a/submodules/TelegramUI/Sources/HiddenMessagesDemoMode.swift
++++ b/submodules/TelegramUI/Sources/HiddenMessagesDemoMode.swift
+@@ -63,6 +63,10 @@ enum HiddenMessagesDemoMode {
+     static var allPeerIds: Set<PeerId> {
+         var ids = Set(otherChats.map { PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value($0.id)) })
+         ids.insert(peerId)
++        if CommunityNotesDemoMode.isEnabled {
++            ids.insert(CommunityNotesDemoMode.channelId)
++            ids.insert(CommunityNotesDemoMode.botId)
++        }
+         return ids
+     }
+ 
+@@ -70,6 +74,7 @@ enum HiddenMessagesDemoMode {
+     static func installChatListFilter() {
+         if isEnabled {
+             HiddenChatsStore.demoChatListPeerIds = allPeerIds
++            localDemoPeerIds = allPeerIds
+         }
+     }
+ 
+@@ -104,14 +109,14 @@ enum HiddenMessagesDemoMode {
+         Line(daysAgo: 0, time: 938, incoming: true, text: "He just texted me “what are you two up to?” 😅")
+     ]
+ 
+-    private static func storeLocalImage(context: AccountContext, envKey: String, fileId: Int64) -> TelegramMediaImageRepresentation? {
++    static func storeLocalImage(context: AccountContext, envKey: String, fileId: Int64) -> TelegramMediaImageRepresentation? {
+         guard let path = ProcessInfo.processInfo.environment[envKey] else {
+             return nil
+         }
+         return storeLocalImage(context: context, path: path, fileId: fileId)
+     }
+ 
+-    private static func storeLocalImage(context: AccountContext, path: String, fileId: Int64) -> TelegramMediaImageRepresentation? {
++    static func storeLocalImage(context: AccountContext, path: String, fileId: Int64) -> TelegramMediaImageRepresentation? {
+         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)), let image = UIImage(data: data) else {
+             return nil
+         }
+@@ -307,13 +312,20 @@ enum HiddenMessagesDemoMode {
+         transaction.updateCurrentPeerNotificationSettings([peerId: TelegramPeerNotificationSettings.defaultSettings])
+     }
+ 
+-    /// Applies one of Classic's built-in colour presets app-wide (TG_DEMO_THEME=purple|blue), the same values as
++    /// Applies one of Classic's built-in colour presets app-wide (TG_DEMO_THEME=purple|blue|green), the same values as
+     /// Appearance ▸ colour presets, so recordings don't show the default green.
+     static func applyTheme(context: AccountContext) {
+         let accent: PresentationThemeAccentColor
+         switch ProcessInfo.processInfo.environment["TG_DEMO_THEME"] ?? "purple" {
+         case "blue":
+             accent = PresentationThemeAccentColor(index: 106, baseColor: .preset, accentColor: 0xfff55783, bubbleColors: [0xffd6f5ff, 0xffc9fdfe], wallpaper: defaultBuiltinWallpaper(data: .default, colors: [0x8dc0eb, 0xb9d1ea, 0xc6b1ef, 0xebd7ef], intensity: 50, rotation: nil))
++        case "skyblue":
++            // Light blue, matching the Community Notes bot's picture: Telegram blue accent, pale blue bubbles, a sky
++            // wallpaper.
++            accent = PresentationThemeAccentColor(index: 107, baseColor: .preset, accentColor: 0xFF2A8DE0, bubbleColors: [0xffE3F2FF], wallpaper: defaultBuiltinWallpaper(data: .default, colors: [0x9dd4f6, 0xd3ecfb, 0x7cb8ee, 0xbfe0f8], intensity: 50, rotation: nil))
++        case "green":
++            // Classic's green preset (Appearance ▸ colour presets, index 104).
++            accent = PresentationThemeAccentColor(index: 104, baseColor: .preset, accentColor: 0xFF5A9E29, bubbleColors: [0xffFFF8DF], wallpaper: defaultBuiltinWallpaper(data: .variant13, colors: [0x7fc289, 0xe4d573, 0xafd677, 0xf0c07a], intensity: 50, rotation: nil))
+         case "none":
+             return
+         default:
+-- 
+2.54.0 (Apple Git-157)
+

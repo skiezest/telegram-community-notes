@@ -1,0 +1,9 @@
+The patches and the source files in this repository modify Telegram for iOS
+(https://github.com/TelegramMessenger/Telegram-iOS) and are released under the
+same terms as Telegram's apps: the GNU General Public License, version 2 or
+(at your option) any later version.
+
+Full text: https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+
+demo-video/ (the Remotion project) is released under the same terms. Remotion
+itself has its own license: https://www.remotion.dev/license

@@ -1,0 +1,2509 @@
+From f6014ba0654bb314f0b4352628966db46c1d30c4 Mon Sep 17 00:00:00 2001
+From: skiezest <skiezest@gmail.com>
+Date: Sun, 13 Dec 2026 01:27:51 +0100
+Subject: [PATCH] Community Notes
+
+Readers add context to channel posts. A note shows under the post once people who usually disagree rate it helpful; writers stay anonymous behind an alias with a public record. Client half: the note model, the note block under the post, the rating sheet with the writer's profile, Add Context in the post's menu.
+---
+ .../Sources/Account/AccountManager.swift      |   1 +
+ ...ncCore_CommunityNoteMessageAttribute.swift | 129 +++
+ .../Messages/CommunityNotes.swift             |  63 ++
+ .../Sources/Utils/MessageUtils.swift          |   9 +
+ submodules/TelegramUI/BUILD                   |   1 +
+ .../AlertComponent/Sources/AlertContent.swift |   3 +
+ .../Sources/ChatMessageBubbleItemNode.swift   |   7 +-
+ .../BUILD                                     |   3 +
+ ...hatMessageFactCheckBubbleContentNode.swift | 295 +++++-
+ .../Components/CommunityNotes/BUILD           |  35 +
+ .../Sources/CommunityNoteAuthor.swift         | 201 ++++
+ .../Sources/CommunityNoteRatingScreen.swift   | 969 ++++++++++++++++++
+ .../Sources/CommunityNotes.swift              | 161 +++
+ .../Sources/CommunityNotesIcon.swift          | 321 ++++++
+ .../ChatInterfaceStateContextMenus.swift      |  39 +
+ 15 files changed, 2227 insertions(+), 10 deletions(-)
+ create mode 100644 submodules/TelegramCore/Sources/SyncCore/SyncCore_CommunityNoteMessageAttribute.swift
+ create mode 100644 submodules/TelegramCore/Sources/TelegramEngine/Messages/CommunityNotes.swift
+ create mode 100644 submodules/TelegramUI/Components/CommunityNotes/BUILD
+ create mode 100644 submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNoteAuthor.swift
+ create mode 100644 submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNoteRatingScreen.swift
+ create mode 100644 submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNotes.swift
+ create mode 100644 submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNotesIcon.swift
+
+diff --git a/submodules/TelegramCore/Sources/Account/AccountManager.swift b/submodules/TelegramCore/Sources/Account/AccountManager.swift
+index 6e92795f..71a22f44 100644
+--- a/submodules/TelegramCore/Sources/Account/AccountManager.swift
++++ b/submodules/TelegramCore/Sources/Account/AccountManager.swift
+@@ -240,6 +240,7 @@ private var declaredEncodables: Void = {
+     declareEncodable(OutgoingQuickReplyMessageAttribute.self, f: { OutgoingQuickReplyMessageAttribute(decoder: $0) })
+     declareEncodable(EffectMessageAttribute.self, f: { EffectMessageAttribute(decoder: $0) })
+     declareEncodable(FactCheckMessageAttribute.self, f: { FactCheckMessageAttribute(decoder: $0) })
++    declareEncodable(CommunityNoteMessageAttribute.self, f: { CommunityNoteMessageAttribute(decoder: $0) })
+     declareEncodable(TelegramMediaPaidContent.self, f: { TelegramMediaPaidContent(decoder: $0) })
+     declareEncodable(ReportDeliveryMessageAttribute.self, f: { ReportDeliveryMessageAttribute(decoder: $0) })
+     declareEncodable(PaidStarsMessageAttribute.self, f: { PaidStarsMessageAttribute(decoder: $0) })
+diff --git a/submodules/TelegramCore/Sources/SyncCore/SyncCore_CommunityNoteMessageAttribute.swift b/submodules/TelegramCore/Sources/SyncCore/SyncCore_CommunityNoteMessageAttribute.swift
+new file mode 100644
+index 00000000..c1804c6e
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/SyncCore/SyncCore_CommunityNoteMessageAttribute.swift
+@@ -0,0 +1,129 @@
++import Postbox
++
++/// Context that readers added to a channel post (Community Notes). A note is written by a reader, rated by other
++/// readers, and shown under the post once people who usually disagree both rate it helpful.
++public final class CommunityNoteMessageAttribute: MessageAttribute, Equatable {
++    public enum Status: Int32 {
++        /// Readers are still rating it: only its author (and raters) see it.
++        case needsRatings = 0
++        /// Rated helpful by people with different points of view: shown to everyone.
++        case shown = 1
++    }
++
++    public enum Rating: Int32 {
++        case none = 0
++        case helpful = 1
++        case somewhatHelpful = 2
++        case notHelpful = 3
++    }
++
++    /// Who wrote a note, as readers see it: an alias the writer got on joining, never their account. It is fixed, so a
++    /// writer builds a record under it, which readers can weigh without knowing who is behind it.
++    public struct Author: Equatable {
++        /// A made-up name, such as "Calm Otter".
++        public let alias: String
++        /// The alias's picture: an emoji on one of the peer colours.
++        public let emoji: String
++        public let colorIndex: Int32
++        /// The alias's record: notes written, the share of them rated helpful, and when it started writing.
++        public let noteCount: Int32
++        public let helpfulPercent: Int32
++        public let sinceDate: Int32
++        /// Among the writers whose notes are most often rated helpful.
++        public let isTopWriter: Bool
++
++        public init(alias: String, emoji: String, colorIndex: Int32, noteCount: Int32, helpfulPercent: Int32, sinceDate: Int32, isTopWriter: Bool) {
++            self.alias = alias
++            self.emoji = emoji
++            self.colorIndex = colorIndex
++            self.noteCount = noteCount
++            self.helpfulPercent = helpfulPercent
++            self.sinceDate = sinceDate
++            self.isTopWriter = isTopWriter
++        }
++    }
++
++    public let text: String
++    public let entities: [MessageTextEntity]
++    public let status: Status
++    /// The note was written on this account.
++    public let isOwn: Bool
++    /// This account's rating of the note.
++    public let rating: Rating
++    /// Helpful ratings so far, and how many the note needs (from both sides) to be shown.
++    public let helpfulCount: Int32
++    public let requiredCount: Int32
++    /// The note's writer, by alias (nil while the server has not said).
++    public let author: Author?
++
++    public var associatedPeerIds: [PeerId] {
++        return []
++    }
++
++    public init(text: String, entities: [MessageTextEntity], status: Status, isOwn: Bool, rating: Rating, helpfulCount: Int32, requiredCount: Int32, author: Author? = nil) {
++        self.text = text
++        self.entities = entities
++        self.status = status
++        self.isOwn = isOwn
++        self.rating = rating
++        self.helpfulCount = helpfulCount
++        self.requiredCount = requiredCount
++        self.author = author
++    }
++
++    public init(decoder: PostboxDecoder) {
++        self.text = decoder.decodeStringForKey("t", orElse: "")
++        self.entities = decoder.decodeObjectArrayWithDecoderForKey("e")
++        self.status = Status(rawValue: decoder.decodeInt32ForKey("s", orElse: 0)) ?? .needsRatings
++        self.isOwn = decoder.decodeBoolForKey("o", orElse: false)
++        self.rating = Rating(rawValue: decoder.decodeInt32ForKey("r", orElse: 0)) ?? .none
++        self.helpfulCount = decoder.decodeInt32ForKey("h", orElse: 0)
++        self.requiredCount = decoder.decodeInt32ForKey("q", orElse: 0)
++        if let alias = decoder.decodeOptionalStringForKey("a.n") {
++            self.author = Author(
++                alias: alias,
++                emoji: decoder.decodeStringForKey("a.e", orElse: ""),
++                colorIndex: decoder.decodeInt32ForKey("a.c", orElse: 0),
++                noteCount: decoder.decodeInt32ForKey("a.k", orElse: 0),
++                helpfulPercent: decoder.decodeInt32ForKey("a.h", orElse: 0),
++                sinceDate: decoder.decodeInt32ForKey("a.d", orElse: 0),
++                isTopWriter: decoder.decodeBoolForKey("a.t", orElse: false)
++            )
++        } else {
++            self.author = nil
++        }
++    }
++
++    public func encode(_ encoder: PostboxEncoder) {
++        encoder.encodeString(self.text, forKey: "t")
++        encoder.encodeObjectArray(self.entities, forKey: "e")
++        encoder.encodeInt32(self.status.rawValue, forKey: "s")
++        encoder.encodeBool(self.isOwn, forKey: "o")
++        encoder.encodeInt32(self.rating.rawValue, forKey: "r")
++        encoder.encodeInt32(self.helpfulCount, forKey: "h")
++        encoder.encodeInt32(self.requiredCount, forKey: "q")
++        if let author = self.author {
++            encoder.encodeString(author.alias, forKey: "a.n")
++            encoder.encodeString(author.emoji, forKey: "a.e")
++            encoder.encodeInt32(author.colorIndex, forKey: "a.c")
++            encoder.encodeInt32(author.noteCount, forKey: "a.k")
++            encoder.encodeInt32(author.helpfulPercent, forKey: "a.h")
++            encoder.encodeInt32(author.sinceDate, forKey: "a.d")
++            encoder.encodeBool(author.isTopWriter, forKey: "a.t")
++        } else {
++            encoder.encodeNil(forKey: "a.n")
++        }
++    }
++
++    public func withUpdatedRating(_ rating: Rating) -> CommunityNoteMessageAttribute {
++        return CommunityNoteMessageAttribute(text: self.text, entities: self.entities, status: self.status, isOwn: self.isOwn, rating: rating, helpfulCount: self.helpfulCount, requiredCount: self.requiredCount, author: self.author)
++    }
++
++    public func withUpdatedProgress(helpfulCount: Int32, status: Status) -> CommunityNoteMessageAttribute {
++        return CommunityNoteMessageAttribute(text: self.text, entities: self.entities, status: status, isOwn: self.isOwn, rating: self.rating, helpfulCount: helpfulCount, requiredCount: self.requiredCount, author: self.author)
++    }
++
++    public static func ==(lhs: CommunityNoteMessageAttribute, rhs: CommunityNoteMessageAttribute) -> Bool {
++        return lhs.text == rhs.text && lhs.entities == rhs.entities && lhs.status == rhs.status && lhs.isOwn == rhs.isOwn && lhs.rating == rhs.rating && lhs.helpfulCount == rhs.helpfulCount && lhs.requiredCount == rhs.requiredCount && lhs.author == rhs.author
++    }
++}
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Messages/CommunityNotes.swift b/submodules/TelegramCore/Sources/TelegramEngine/Messages/CommunityNotes.swift
+new file mode 100644
+index 00000000..463d931e
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Messages/CommunityNotes.swift
+@@ -0,0 +1,63 @@
++import Foundation
++import Postbox
++import SwiftSignalKit
++
++/// Helpful ratings a note needs, from readers on both sides, before it is shown to everyone.
++public let communityNoteRequiredRatings: Int32 = 20
++
++// Community Notes, client side. The server half is not part of this concept: there, `addCommunityNote` and
++// `rateCommunityNote` would be requests (messages.addNote / messages.rateNote), and the server would push the
++// attribute's status and counts with the post, as it does for fact checks. Here they update the local message.
++
++func _internal_updateCommunityNote(postbox: Postbox, messageId: EngineMessage.Id, _ f: @escaping (CommunityNoteMessageAttribute?) -> CommunityNoteMessageAttribute?) -> Signal<Never, NoError> {
++    return postbox.transaction { transaction -> Void in
++        transaction.updateMessage(messageId, update: { currentMessage in
++            let current = currentMessage.attributes.first(where: { $0 is CommunityNoteMessageAttribute }) as? CommunityNoteMessageAttribute
++            let updated = f(current)
++            if updated == current {
++                return .skip
++            }
++            let storeForwardInfo = currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init)
++            var attributes = currentMessage.attributes.filter { !($0 is CommunityNoteMessageAttribute) }
++            if let updated {
++                attributes.append(updated)
++            }
++            return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: currentMessage.tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: currentMessage.media))
++        })
++    }
++    |> ignoreValues
++}
++
++func _internal_addCommunityNote(postbox: Postbox, messageId: EngineMessage.Id, text: String, entities: [MessageTextEntity]) -> Signal<Never, NoError> {
++    return _internal_updateCommunityNote(postbox: postbox, messageId: messageId, { current in
++        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++            // An empty edit withdraws your own note; someone else's stays.
++            return (current?.isOwn ?? true) ? nil : current
++        }
++        if let current, current.isOwn {
++            return CommunityNoteMessageAttribute(text: text, entities: entities, status: current.status, isOwn: true, rating: current.rating, helpfulCount: current.helpfulCount, requiredCount: current.requiredCount, author: current.author)
++        }
++        return CommunityNoteMessageAttribute(text: text, entities: entities, status: .needsRatings, isOwn: true, rating: .none, helpfulCount: 0, requiredCount: communityNoteRequiredRatings)
++    })
++}
++
++func _internal_rateCommunityNote(postbox: Postbox, messageId: EngineMessage.Id, rating: CommunityNoteMessageAttribute.Rating) -> Signal<Never, NoError> {
++    return _internal_updateCommunityNote(postbox: postbox, messageId: messageId, { current in
++        return current?.withUpdatedRating(rating)
++    })
++}
++
++public extension TelegramEngine.Messages {
++    func addCommunityNote(messageId: EngineMessage.Id, text: String, entities: [MessageTextEntity]) -> Signal<Never, NoError> {
++        return _internal_addCommunityNote(postbox: self.account.postbox, messageId: messageId, text: text, entities: entities)
++    }
++
++    func rateCommunityNote(messageId: EngineMessage.Id, rating: CommunityNoteMessageAttribute.Rating) -> Signal<Never, NoError> {
++        return _internal_rateCommunityNote(postbox: self.account.postbox, messageId: messageId, rating: rating)
++    }
++
++    /// Sets a post's note directly: how notes arrive from the server, and how a demo seeds them.
++    func updateCommunityNote(messageId: EngineMessage.Id, _ f: @escaping (CommunityNoteMessageAttribute?) -> CommunityNoteMessageAttribute?) -> Signal<Never, NoError> {
++        return _internal_updateCommunityNote(postbox: self.account.postbox, messageId: messageId, f)
++    }
++}
+diff --git a/submodules/TelegramCore/Sources/Utils/MessageUtils.swift b/submodules/TelegramCore/Sources/Utils/MessageUtils.swift
+index 01bec102..ccf035e8 100644
+--- a/submodules/TelegramCore/Sources/Utils/MessageUtils.swift
++++ b/submodules/TelegramCore/Sources/Utils/MessageUtils.swift
+@@ -643,6 +643,15 @@ public extension Message {
+         return nil
+     }
+     
++    var communityNoteAttribute: CommunityNoteMessageAttribute? {
++        for attribute in self.attributes {
++            if let attribute = attribute as? CommunityNoteMessageAttribute {
++                return attribute
++            }
++        }
++        return nil
++    }
++    
+     var inlineBotAttribute: InlineBusinessBotMessageAttribute? {
+         for attribute in self.attributes {
+             if let attribute = attribute as? InlineBusinessBotMessageAttribute {
+diff --git a/submodules/TelegramUI/BUILD b/submodules/TelegramUI/BUILD
+index ed6f4402..27007f7e 100644
+--- a/submodules/TelegramUI/BUILD
++++ b/submodules/TelegramUI/BUILD
+@@ -515,6 +515,7 @@ swift_library(
+         "//submodules/TelegramUI/Components/Stars/StarsTransactionScreen",
+         "//submodules/TelegramUI/Components/Stars/StarsWithdrawalScreen",
+         "//submodules/TelegramUI/Components/Chat/FactCheckAlertController",
++        "//submodules/TelegramUI/Components/CommunityNotes",
+         "//submodules/TelegramUI/Components/Chat/ChatMessagePaymentAlertController",
+         "//submodules/TelegramUI/Components/PeerManagement/OwnershipTransferController",
+         "//submodules/TelegramUI/Components/PeerManagement/OldChannelsController",
+diff --git a/submodules/TelegramUI/Components/AlertComponent/Sources/AlertContent.swift b/submodules/TelegramUI/Components/AlertComponent/Sources/AlertContent.swift
+index d07465bf..8ad530b9 100644
+--- a/submodules/TelegramUI/Components/AlertComponent/Sources/AlertContent.swift
++++ b/submodules/TelegramUI/Components/AlertComponent/Sources/AlertContent.swift
+@@ -343,6 +343,9 @@ public final class AlertTextComponent: Component {
+                         highlightColor: linkColor.withAlphaComponent(0.2),
+                         manualVisibilityControl: true,
+                         resetAnimationsOnVisibilityChange: true,
++                        // Drawn with the alert: drawn in the background, it showed up to a second late when the alert
++                        // opened beside the keyboard (Add Context, Add Fact Check), the box empty where it goes.
++                        displaysAsynchronously: false,
+                         highlightAction: { attributes in
+                             if let _ = attributes[NSAttributedString.Key(rawValue: TelegramTextAttributes.URL)] {
+                                 return NSAttributedString.Key(rawValue: TelegramTextAttributes.URL)
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+index 6013f525..7224b7a8 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+@@ -418,7 +418,12 @@ private func contentNodeMessagesAndClassesForItem(_ item: ChatMessageItem) -> ([
+             }
+         }
+         
+-        if let attribute = message.factCheckAttribute, case .Loaded = attribute.content, messageWithFactCheckToAdd == nil {
++        var hasLoadedFactCheck = false
++        if let attribute = message.factCheckAttribute, case .Loaded = attribute.content {
++            hasLoadedFactCheck = true
++        }
++        // A community note shares the fact check's block (a fact check, when there is one, wins).
++        if hasLoadedFactCheck || message.communityNoteAttribute != nil, messageWithFactCheckToAdd == nil {
+             messageWithFactCheckToAdd = (message, itemAttributes)
+         }
+         
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageFactCheckBubbleContentNode/BUILD b/submodules/TelegramUI/Components/Chat/ChatMessageFactCheckBubbleContentNode/BUILD
+index ad2af022..7ff161eb 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageFactCheckBubbleContentNode/BUILD
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageFactCheckBubbleContentNode/BUILD
+@@ -24,6 +24,9 @@ swift_library(
+         "//submodules/TelegramUI/Components/Chat/ChatMessageItemCommon",
+         "//submodules/TelegramUI/Components/Chat/MessageInlineBlockBackgroundView",
+         "//submodules/TextSelectionNode",
++        "//submodules/TelegramUI/Components/CommunityNotes",
++        "//submodules/ComponentFlow",
++        "//submodules/TelegramUI/Components/AnimatedTextComponent",
+     ],
+     visibility = [
+         "//visibility:public",
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageFactCheckBubbleContentNode/Sources/ChatMessageFactCheckBubbleContentNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageFactCheckBubbleContentNode/Sources/ChatMessageFactCheckBubbleContentNode.swift
+index 19a1eff7..279f9d5f 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageFactCheckBubbleContentNode/Sources/ChatMessageFactCheckBubbleContentNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageFactCheckBubbleContentNode/Sources/ChatMessageFactCheckBubbleContentNode.swift
+@@ -14,6 +14,9 @@ import MessageInlineBlockBackgroundView
+ import TextSelectionNode
+ import Geocoding
+ import UrlEscaping
++import CommunityNotes
++import ComponentFlow
++import AnimatedTextComponent
+ 
+ private func generateMaskImage() -> UIImage? {
+     return generateImage(CGSize(width: 140, height: 30), rotatedContext: { size, context in
+@@ -60,6 +63,19 @@ public class ChatMessageFactCheckBubbleContentNode: ChatMessageBubbleContentNode
+     
+     private var countryName: String?
+     
++    /// The community note shown in place of a fact check, when the post has a note and no fact check.
++    private var note: CommunityNoteMessageAttribute?
++    private var appliedNoteStatus: CommunityNoteMessageAttribute.Status?
++    private var appliedMainColor: UIColor?
++    
++    /// A note's badge: its text rolls letter by letter when it changes ("Rate it" to "Rated helpful", "5 of 20" to
++    /// "8 of 20"), on a pill that springs to the new width. The fact check's badge keeps `titleBadgeLabel`.
++    private let badgeText = ComponentView<Empty>()
++    private let badgeBackgroundView = UIView()
++    private var appliedBadgeString: String?
++    /// The block's views and their alphas while its picture is in the rating sheet.
++    private var hiddenBlockAlphas: [(UIView, CGFloat)]?
++    
+     required public init() {
+         self.titleNode = TextNode()
+         self.titleBadgeLabel = TextNode()
+@@ -121,13 +137,148 @@ public class ChatMessageFactCheckBubbleContentNode: ChatMessageBubbleContentNode
+     }
+     
+     @objc private func badgePressed() {
+-        guard let item = self.item, let countryName = self.countryName else {
++        guard let item = self.item else {
++            return
++        }
++        if let note = self.note {
++            if note.isOwn {
++                item.controllerInteraction.displayMessageTooltip(item.message.id, note.status == .shown ? CommunityNotesStrings.shownFooter : CommunityNotesStrings.pendingFooter, true, self.titleBadgeButton, nil)
++            } else {
++                let context = item.context
++                // A note belongs to its post: rating a forwarded copy rates the original, and the copy shows it too.
++                var messageIds = [item.message.id]
++                if let sourceMessageId = item.message.forwardInfo?.sourceMessageId, sourceMessageId != item.message.id {
++                    messageIds.append(sourceMessageId)
++                }
++                let controller = CommunityNoteRatingScreen(context: context, noteText: note.text, author: note.author, transitionSource: self.communityNoteTransitionSource(), rate: { rating in
++                    for messageId in messageIds {
++                        let _ = context.engine.messages.rateCommunityNote(messageId: messageId, rating: rating).startStandalone()
++                    }
++                })
++                item.controllerInteraction.navigationController()?.pushViewController(controller)
++            }
++            return
++        }
++        guard let countryName = self.countryName else {
+             return
+         }
+         
+         item.controllerInteraction.displayMessageTooltip(item.message.id, item.presentationData.strings.Conversation_FactCheck_Description(countryName).string, true, self.titleBadgeButton, nil)
+     }
+     
++    /// A picture of the note block for the rating sheet's flight, taken with the badge at rest (not mid-highlight).
++    private func communityNoteTransitionSource() -> CommunityNoteTransitionSource? {
++        guard let item = self.item, let backgroundView = self.backgroundView, self.view.window != nil else {
++            return nil
++        }
++        let badgeViews = [self.titleBadgeButton?.view, self.titleBadgeLabel.view, self.badgeBackgroundView, self.badgeText.view].compactMap({ $0 })
++        for view in badgeViews {
++            view.layer.removeAnimation(forKey: "opacity")
++            view.alpha = 1.0
++        }
++        let blockFrame = backgroundView.frame
++        // Two pictures from the block's layers as they are (nothing is committed, so nothing flickers): the block
++        // without its badge, which the sheet's copy of the note has no use for, and the badge alone, which the
++        // flight lays over it and fades. The badge picture must hold nothing else: a second whole block over the
++        // first drew its translucent fill twice, a darker box that snapped lighter as the real block came back.
++        let format = UIGraphicsImageRendererFormat()
++        format.opaque = false
++        format.scale = UIScreenScale
++        let alphas = badgeViews.map { $0.alpha }
++        badgeViews.forEach { $0.alpha = 0.0 }
++        let cardImage = UIGraphicsImageRenderer(size: blockFrame.size, format: format).image { context in
++            context.cgContext.translateBy(x: -blockFrame.minX, y: -blockFrame.minY)
++            self.view.layer.render(in: context.cgContext)
++        }
++        zip(badgeViews, alphas).forEach { $0.alpha = $1 }
++        let badgeImage = UIGraphicsImageRenderer(size: blockFrame.size, format: format).image { context in
++            for view in badgeViews where !view.isHidden && view.alpha > 0.0 {
++                let frame = view.convert(view.bounds, to: self.view)
++                context.cgContext.saveGState()
++                context.cgContext.translateBy(x: frame.minX - blockFrame.minX, y: frame.minY - blockFrame.minY)
++                context.cgContext.setAlpha(view.alpha)
++                view.layer.render(in: context.cgContext)
++                context.cgContext.restoreGState()
++            }
++        }
++        let bubble = item.presentationData.theme.theme.chat.message.incoming.bubble
++        let bubbleColor = (item.presentationData.theme.wallpaper.isEmpty ? bubble.withoutWallpaper.fill.first : bubble.withWallpaper.fill.first) ?? .white
++        return CommunityNoteTransitionSource(
++            badgeImage: badgeImage,
++            cardImage: cardImage,
++            frame: self.view.convert(blockFrame, to: nil),
++            cornerRadius: backgroundView.layer.cornerRadius > 0.0 ? backgroundView.layer.cornerRadius : 6.0,
++            backgroundColor: bubbleColor,
++            window: self.view.window,
++            setHidden: { [weak self] hidden in
++                self?.setNoteBlockHidden(hidden)
++            }
++        )
++    }
++    
++    /// Hides the block (everything but the date and views line) while its picture is in the rating sheet.
++    private func setNoteBlockHidden(_ hidden: Bool) {
++        if hidden {
++            if self.hiddenBlockAlphas != nil {
++                return
++            }
++            let statusView = self.statusNode.isNodeLoaded ? self.statusNode.view : nil
++            var alphas: [(UIView, CGFloat)] = []
++            for view in self.view.subviews where view !== statusView {
++                alphas.append((view, view.alpha))
++                view.layer.removeAnimation(forKey: "opacity")
++                view.alpha = 0.0
++            }
++            self.hiddenBlockAlphas = alphas
++        } else if let alphas = self.hiddenBlockAlphas {
++            self.hiddenBlockAlphas = nil
++            for (view, alpha) in alphas {
++                view.alpha = alpha
++            }
++        }
++    }
++    
++    private func playBadgeShine(frame: CGRect, color: UIColor) {
++        let container = UIView(frame: frame)
++        container.isUserInteractionEnabled = false
++        container.clipsToBounds = true
++        container.layer.cornerRadius = frame.height / 2.0
++        if let badgeTextView = self.badgeText.view {
++            self.view.insertSubview(container, aboveSubview: badgeTextView)
++        } else {
++            self.view.addSubview(container)
++        }
++        
++        let bandWidth = max(frame.height * 2.4, 28.0)
++        let band = CAGradientLayer()
++        band.colors = [UIColor(white: 1.0, alpha: 0.0).cgColor, UIColor(white: 1.0, alpha: 0.9).cgColor, UIColor(white: 1.0, alpha: 0.0).cgColor]
++        band.startPoint = CGPoint(x: 0.0, y: 0.5)
++        band.endPoint = CGPoint(x: 1.0, y: 0.5)
++        band.frame = CGRect(x: -bandWidth, y: -frame.height, width: bandWidth, height: frame.height * 3.0)
++        band.transform = CATransform3DMakeRotation(0.35, 0.0, 0.0, 1.0)
++        container.layer.addSublayer(band)
++        
++        let sweep = CABasicAnimation(keyPath: "position.x")
++        sweep.fromValue = -bandWidth / 2.0
++        sweep.toValue = frame.width + bandWidth / 2.0
++        sweep.duration = 0.75
++        sweep.beginTime = CACurrentMediaTime() + 0.1
++        sweep.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
++        sweep.fillMode = .both
++        sweep.isRemovedOnCompletion = false
++        band.add(sweep, forKey: "sweep")
++        
++        // The pill flushes with the accent and settles back, with a small pop.
++        self.badgeBackgroundView.layer.animate(from: color.withMultipliedAlpha(0.3).cgColor, to: color.withMultipliedAlpha(0.1).cgColor, keyPath: "backgroundColor", timingFunction: CAMediaTimingFunctionName.easeOut.rawValue, duration: 0.9)
++        for layer in [self.badgeBackgroundView.layer, self.badgeText.view?.layer].compactMap({ $0 }) {
++            layer.animateSpring(from: 0.86 as NSNumber, to: 1.0 as NSNumber, keyPath: "transform.scale", duration: 0.6, damping: 55.0)
++        }
++        
++        Queue.mainQueue().after(1.1, { [weak container] in
++            container?.removeFromSuperview()
++        })
++    }
++    
+     @objc private func expandPressed() {
+         self.isExpanded = !self.isExpanded
+         guard let item = self.item else{
+@@ -322,6 +473,13 @@ public class ChatMessageFactCheckBubbleContentNode: ChatMessageBubbleContentNode
+                     }
+                 }
+                 
++                var note: CommunityNoteMessageAttribute?
++                if rawText.isEmpty, let attribute = item.message.communityNoteAttribute {
++                    note = attribute
++                    rawText = attribute.text
++                    rawEntities = attribute.entities
++                }
++                
+                 let dateFormat: MessageTimestampStatusFormat
+                 if item.presentationData.isPreview {
+                     dateFormat = .full
+@@ -373,13 +531,32 @@ public class ChatMessageFactCheckBubbleContentNode: ChatMessageBubbleContentNode
+                 backgroundInsets.left += layoutConstants.text.bubbleInsets.left
+                 backgroundInsets.right += layoutConstants.text.bubbleInsets.right
+                 
+-                let mainColor = messageTheme.scamColor
++                let mainColor = note != nil ? messageTheme.accentTextColor : messageTheme.scamColor
+                 
+-                let (titleLayout, titleApply) = titleLayout(TextNodeLayoutArguments(attributedString: NSAttributedString(string: item.presentationData.strings.Message_FactCheck, font: textBoldFont, textColor: mainColor), backgroundColor: nil, maximumNumberOfLines: 0, truncationType: .end, constrainedSize: textConstrainedSize, alignment: .natural, cutout: nil, insets: textInsets, lineColor: mainColor))
++                let titleString: String
++                let badgeString: String
++                let footerString: String?
++                if let note {
++                    if note.status == .shown {
++                        titleString = CommunityNotesStrings.title
++                        badgeString = note.isOwn ? CommunityNotesStrings.shownToEveryone : (CommunityNotesStrings.ratedLabel(note.rating) ?? CommunityNotesStrings.rate)
++                        footerString = CommunityNotesStrings.shownFooter
++                    } else {
++                        titleString = CommunityNotesStrings.ownTitle
++                        badgeString = CommunityNotesStrings.needsRatings(note.helpfulCount, of: note.requiredCount)
++                        footerString = CommunityNotesStrings.pendingFooter
++                    }
++                } else {
++                    titleString = item.presentationData.strings.Message_FactCheck
++                    badgeString = item.presentationData.strings.Message_FactCheck_WhatIsThis
++                    footerString = nil
++                }
++                
++                let (titleLayout, titleApply) = titleLayout(TextNodeLayoutArguments(attributedString: NSAttributedString(string: titleString, font: textBoldFont, textColor: mainColor), backgroundColor: nil, maximumNumberOfLines: 0, truncationType: .end, constrainedSize: textConstrainedSize, alignment: .natural, cutout: nil, insets: textInsets, lineColor: mainColor))
+                 
+                 let titleBadgePadding: CGFloat = 5.0
+                 let titleBadgeSpacing: CGFloat = 5.0
+-                let titleBadgeString = NSAttributedString(string: item.presentationData.strings.Message_FactCheck_WhatIsThis, font: badgeFont, textColor: mainColor)
++                let titleBadgeString = NSAttributedString(string: badgeString, font: badgeFont, textColor: mainColor)
+                 let (titleBadgeLayout, titleBadgeApply) = titleBadgeLayout(TextNodeLayoutArguments(attributedString: titleBadgeString, maximumNumberOfLines: 1, truncationType: .end, constrainedSize: textConstrainedSize))
+                 
+                 let countryName: String
+@@ -399,7 +576,7 @@ public class ChatMessageFactCheckBubbleContentNode: ChatMessageBubbleContentNode
+                 
+                 let (textLayout, textApply) = textLayout(TextNodeLayoutArguments(attributedString: finalAttributedText, backgroundColor: nil, maximumNumberOfLines: 0, truncationType: .end, constrainedSize: textConstrainedSize, alignment: .natural, cutout: nil, insets: textInsets, lineColor: messageTheme.accentControlColor))
+                 
+-                let additionalAttributedText = NSMutableAttributedString(string: item.presentationData.strings.Conversation_FactCheck_InnerDescription(countryName).string, font: badgeFont, textColor: mainColor)
++                let additionalAttributedText = NSMutableAttributedString(string: footerString ?? item.presentationData.strings.Conversation_FactCheck_InnerDescription(countryName).string, font: badgeFont, textColor: mainColor)
+                 additionalAttributedText.append(NSAttributedString(string: "__", font: badgeFont, textColor: .clear))
+                 
+                 let (additionalTextLayout, additionalTextApply) = additionalTextLayout(TextNodeLayoutArguments(attributedString: additionalAttributedText, backgroundColor: nil, maximumNumberOfLines: 0, truncationType: .end, constrainedSize: textConstrainedSize, alignment: .natural, lineSpacing: 0.0, cutout: nil, insets: textInsets, lineColor: messageTheme.accentControlColor))
+@@ -504,6 +681,9 @@ public class ChatMessageFactCheckBubbleContentNode: ChatMessageBubbleContentNode
+                             
+                             strongSelf.item = item
+                             strongSelf.countryName = countryName
++                            strongSelf.note = note
++                            let colorUpdated = themeUpdated || strongSelf.appliedMainColor != mainColor
++                            strongSelf.appliedMainColor = mainColor
+      
+                             let backgroundView: MessageInlineBlockBackgroundView
+                             if let current = strongSelf.backgroundView {
+@@ -516,7 +696,7 @@ public class ChatMessageFactCheckBubbleContentNode: ChatMessageBubbleContentNode
+                             // Without bubbles the block sits on the page, where it is rounder.
+                             backgroundView.clipCornerRadius = bubblelessBlockInset != nil ? chatMessageBubblelessInlineBlockCornerRadius : nil
+                             
+-                            if themeUpdated {
++                            if colorUpdated {
+                                 strongSelf.lineNode.backgroundColor = mainColor.withAlphaComponent(0.15)
+                             }
+                             
+@@ -553,7 +733,7 @@ public class ChatMessageFactCheckBubbleContentNode: ChatMessageBubbleContentNode
+                                 }
+                             }
+                             
+-                            if themeUpdated {
++                            if colorUpdated {
+                                 strongSelf.expandIcon.image = generateImage(CGSize(width: 15.0, height: 9.0), rotatedContext: { size, context in
+                                     context.clear(CGRect(origin: CGPoint(), size: size))
+                                     context.setStrokeColor(mainColor.cgColor)
+@@ -608,11 +788,19 @@ public class ChatMessageFactCheckBubbleContentNode: ChatMessageBubbleContentNode
+                                             titleBadgeButton.alpha = 0.4
+                                             strongSelf.titleBadgeLabel.layer.removeAnimation(forKey: "opacity")
+                                             strongSelf.titleBadgeLabel.alpha = 0.4
++                                            for view in [strongSelf.badgeBackgroundView, strongSelf.badgeText.view].compactMap({ $0 }) {
++                                                view.layer.removeAnimation(forKey: "opacity")
++                                                view.alpha = 0.4
++                                            }
+                                         } else {
+                                             titleBadgeButton.alpha = 1.0
+                                             titleBadgeButton.layer.animateAlpha(from: 0.4, to: 1.0, duration: 0.2)
+                                             strongSelf.titleBadgeLabel.alpha = 1.0
+                                             strongSelf.titleBadgeLabel.layer.animateAlpha(from: 0.4, to: 1.0, duration: 0.2)
++                                            for view in [strongSelf.badgeBackgroundView, strongSelf.badgeText.view].compactMap({ $0 }) {
++                                                view.alpha = 1.0
++                                                view.layer.animateAlpha(from: 0.4, to: 1.0, duration: 0.2)
++                                            }
+                                         }
+                                     }
+                                 }
+@@ -623,10 +811,59 @@ public class ChatMessageFactCheckBubbleContentNode: ChatMessageBubbleContentNode
+                             titleBadgeButton.isHidden = item.presentationData.isPreview
+                             strongSelf.titleBadgeLabel.isHidden = item.presentationData.isPreview
+                             
+-                            if themeUpdated || titleBadgeButton.backgroundImage(for: .normal) == nil {
+-                                titleBadgeButton.setBackgroundImage(generateFilledCircleImage(diameter: badgeBackgroundFrame.height, color: mainColor.withMultipliedAlpha(0.1))?.stretchableImage(withLeftCapWidth: Int(badgeBackgroundFrame.height / 2), topCapHeight: Int(badgeBackgroundFrame.height / 2)), for: .normal)
++                            if colorUpdated || titleBadgeButton.backgroundImage(for: .normal) == nil {
++                                // The pill is drawn by badgeBackgroundView, so it can spring to a new width. The button keeps
++                                // a transparent image: a layer that draws nothing gets no touches.
++                                titleBadgeButton.setBackgroundImage(generateFilledCircleImage(diameter: badgeBackgroundFrame.height, color: .clear)?.stretchableImage(withLeftCapWidth: Int(badgeBackgroundFrame.height / 2), topCapHeight: Int(badgeBackgroundFrame.height / 2)), for: .normal)
+                             }
+                             
++                            if strongSelf.badgeBackgroundView.superview == nil {
++                                strongSelf.view.insertSubview(strongSelf.badgeBackgroundView, belowSubview: strongSelf.titleBadgeLabel.view)
++                            }
++                            strongSelf.badgeBackgroundView.backgroundColor = mainColor.withMultipliedAlpha(0.1)
++                            strongSelf.badgeBackgroundView.layer.cornerRadius = badgeBackgroundFrame.height / 2.0
++                            strongSelf.badgeBackgroundView.isHidden = item.presentationData.isPreview
++                            
++                            var pillFrame = badgeBackgroundFrame
++                            if let note {
++                                let badgeChanged = strongSelf.appliedBadgeString != nil && strongSelf.appliedBadgeString != badgeString
++                                let badgeTransition: ComponentTransition = badgeChanged ? ComponentTransition(animation: .curve(duration: 0.5, curve: .spring)) : .immediate
++                                let badgeTextSize = strongSelf.badgeText.update(
++                                    transition: badgeTransition,
++                                    component: AnyComponent(AnimatedTextComponent(
++                                        font: badgeFont,
++                                        color: mainColor,
++                                        items: [AnimatedTextComponent.Item(id: AnyHashable(0), content: .text(badgeString))],
++                                        blur: true
++                                    )),
++                                    environment: {},
++                                    containerSize: CGSize(width: 1000.0, height: 100.0)
++                                )
++                                let badgeTextFrame = CGRect(origin: CGPoint(x: titleBadgeFrame.minX, y: floorToScreenPixels(titleBadgeFrame.midY - badgeTextSize.height / 2.0)), size: badgeTextSize)
++                                pillFrame = CGRect(x: badgeTextFrame.minX - titleBadgePadding, y: badgeBackgroundFrame.minY, width: badgeTextSize.width + titleBadgePadding * 2.0, height: badgeBackgroundFrame.height)
++                                if let badgeTextView = strongSelf.badgeText.view {
++                                    if badgeTextView.superview == nil {
++                                        strongSelf.view.insertSubview(badgeTextView, aboveSubview: strongSelf.titleBadgeLabel.view)
++                                    }
++                                    badgeTextView.isHidden = item.presentationData.isPreview
++                                    badgeTransition.setFrame(view: badgeTextView, frame: badgeTextFrame)
++                                }
++                                strongSelf.titleBadgeLabel.isHidden = true
++                                badgeTransition.setFrame(view: strongSelf.badgeBackgroundView, frame: pillFrame)
++                                
++                                // Rated, or gone live: a glint crosses the badge as its new words roll in.
++                                let isSettled = badgeString == CommunityNotesStrings.shownToEveryone || badgeString == CommunityNotesStrings.ratedLabel(note.rating)
++                                if badgeChanged && isSettled {
++                                    strongSelf.playBadgeShine(frame: pillFrame, color: mainColor)
++                                }
++                                strongSelf.appliedBadgeString = badgeString
++                            } else {
++                                strongSelf.badgeText.view?.isHidden = true
++                                strongSelf.badgeBackgroundView.frame = pillFrame
++                                strongSelf.appliedBadgeString = nil
++                            }
++                            titleBadgeButton.frame = pillFrame
++                            
+                             let backgroundFrame = CGRect(origin: CGPoint(x: backgroundInsets.left, y: backgroundInsets.top + topInset), size: CGSize(width: boundingWidth - backgroundInsets.left - backgroundInsets.right, height: contentHeight))
+                             
+                             if isFirstTime {
+@@ -646,6 +883,12 @@ public class ChatMessageFactCheckBubbleContentNode: ChatMessageBubbleContentNode
+                             }
+                             backgroundView.update(size: backgroundFrame.size, isTransparent: false, primaryColor: mainColor, secondaryColor: nil, thirdColor: nil, backgroundColor: nil, pattern: nil, patternTopRightPosition: nil, animation: isFirstTime ? .None : animation)
+                             
++                            // Your note just went live: a sweep of light crosses the block.
++                            if strongSelf.appliedNoteStatus == .needsRatings, note?.status == .shown {
++                                strongSelf.playGoLiveSweep(frame: backgroundFrame, color: mainColor)
++                            }
++                            strongSelf.appliedNoteStatus = note?.status
++                            
+                             animation.animator.updateFrame(layer: strongSelf.lineNode.layer, frame: CGRect(origin: CGPoint(x: 0.0, y: textFrame.height - textSpacing + 1.0), size: CGSize(width: backgroundFrame.width - 9.0 - 6.0, height: 1.0 - UIScreenPixel)), completion: nil)
+                             
+                             if canExpand {
+@@ -721,6 +964,40 @@ public class ChatMessageFactCheckBubbleContentNode: ChatMessageBubbleContentNode
+         }
+     }
+     
++    private func playGoLiveSweep(frame: CGRect, color: UIColor) {
++        let container = UIView(frame: frame)
++        container.isUserInteractionEnabled = false
++        container.clipsToBounds = true
++        container.layer.cornerRadius = 6.0
++        container.layer.cornerCurve = .continuous
++        container.backgroundColor = color.withAlphaComponent(0.0)
++        self.view.insertSubview(container, at: 1)
++        
++        let width = max(frame.width * 0.55, 80.0)
++        let gradient = CAGradientLayer()
++        gradient.colors = [color.withAlphaComponent(0.0).cgColor, color.withAlphaComponent(0.32).cgColor, color.withAlphaComponent(0.0).cgColor]
++        gradient.startPoint = CGPoint(x: 0.0, y: 0.5)
++        gradient.endPoint = CGPoint(x: 1.0, y: 0.5)
++        gradient.frame = CGRect(x: -width, y: -frame.height * 0.25, width: width, height: frame.height * 1.5)
++        gradient.transform = CATransform3DMakeRotation(0.3, 0.0, 0.0, 1.0)
++        container.layer.addSublayer(gradient)
++        
++        let sweep = CABasicAnimation(keyPath: "position.x")
++        sweep.fromValue = -width / 2.0
++        sweep.toValue = frame.width + width / 2.0
++        sweep.duration = 0.9
++        sweep.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
++        sweep.fillMode = .forwards
++        sweep.isRemovedOnCompletion = false
++        gradient.add(sweep, forKey: "sweep")
++        
++        container.layer.animate(from: color.withAlphaComponent(0.16).cgColor, to: color.withAlphaComponent(0.0).cgColor, keyPath: "backgroundColor", timingFunction: CAMediaTimingFunctionName.easeOut.rawValue, duration: 1.1, removeOnCompletion: true, completion: { [weak container] _ in
++            container?.removeFromSuperview()
++        })
++        
++        self.titleNode.layer.animateSpring(from: 0.9 as NSNumber, to: 1.0 as NSNumber, keyPath: "transform.scale", duration: 0.6, damping: 60.0)
++    }
++    
+     override public func animateInsertion(_ currentTimestamp: Double, duration: Double) {
+         self.textNode.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.2)
+         self.statusNode.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.2)
+diff --git a/submodules/TelegramUI/Components/CommunityNotes/BUILD b/submodules/TelegramUI/Components/CommunityNotes/BUILD
+new file mode 100644
+index 00000000..6c23b506
+--- /dev/null
++++ b/submodules/TelegramUI/Components/CommunityNotes/BUILD
+@@ -0,0 +1,35 @@
++load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
++
++swift_library(
++    name = "CommunityNotes",
++    module_name = "CommunityNotes",
++    srcs = glob([
++        "Sources/**/*.swift",
++    ]),
++    copts = [
++        "-warnings-as-errors",
++    ],
++    deps = [
++        "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
++        "//submodules/AsyncDisplayKit:AsyncDisplayKit",
++        "//submodules/Display:Display",
++        "//submodules/TelegramCore:TelegramCore",
++        "//submodules/AccountContext:AccountContext",
++        "//submodules/TelegramPresentationData:TelegramPresentationData",
++        "//submodules/ComponentFlow",
++        "//submodules/Components/MultilineTextComponent",
++        "//submodules/Components/BalancedTextComponent",
++        "//submodules/Components/ComponentDisplayAdapters",
++        "//submodules/TextFormat",
++        "//submodules/TelegramUI/Components/AlertComponent",
++        "//submodules/TelegramUI/Components/AlertComponent/AlertMultilineInputFieldComponent",
++        "//submodules/Components/SheetComponent",
++        "//submodules/Components/ViewControllerComponent",
++        "//submodules/TelegramUI/Components/ButtonComponent",
++        "//submodules/TelegramUI/Components/GlassBarButtonComponent",
++        "//submodules/Components/BundleIconComponent",
++    ],
++    visibility = [
++        "//visibility:public",
++    ],
++)
+diff --git a/submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNoteAuthor.swift b/submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNoteAuthor.swift
+new file mode 100644
+index 00000000..faec98f7
+--- /dev/null
++++ b/submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNoteAuthor.swift
+@@ -0,0 +1,201 @@
++import Foundation
++import UIKit
++import TelegramCore
++import TelegramPresentationData
++import Display
++
++/// A note writer's picture: their alias's emoji on a gradient in one of Telegram's peer colours. Anonymous by design: the
++/// same for every reader, and nothing of the writer's own account in it.
++public enum CommunityNoteAuthorAvatar {
++    /// Top and bottom colours, in the order of the peer name colours (red, orange, violet, green, cyan, blue, pink).
++    private static let gradients: [(UInt32, UInt32)] = [
++        (0xff885e, 0xff516a),
++        (0xffcd6a, 0xffa85c),
++        (0x82b1ff, 0x665fff),
++        (0xa0de7e, 0x54cb68),
++        (0x53edd6, 0x28c9b7),
++        (0x72d5fd, 0x2a9ef1),
++        (0xe0a2f3, 0xd669ed)
++    ]
++
++    public static func image(author: CommunityNoteMessageAttribute.Author, side: CGFloat) -> UIImage {
++        let (top, bottom) = gradients[Int(abs(author.colorIndex)) % gradients.count]
++        let format = UIGraphicsImageRendererFormat()
++        format.opaque = false
++        return UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { context in
++            let c = context.cgContext
++            c.addEllipse(in: CGRect(x: 0.0, y: 0.0, width: side, height: side))
++            c.clip()
++            let colors = [UIColor(rgb: top).cgColor, UIColor(rgb: bottom).cgColor] as CFArray
++            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0]) {
++                c.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 0.0, y: side), options: [])
++            }
++            let string = NSAttributedString(string: author.emoji, attributes: [.font: UIFont.systemFont(ofSize: side * 0.56)])
++            let size = string.size()
++            string.draw(at: CGPoint(x: (side - size.width) / 2.0, y: (side - size.height) / 2.0 + side * 0.02))
++        }
++    }
++}
++
++/// A writer's card: who wrote the note, as far as anyone can know. Their alias and picture, whether they are a top
++/// writer, their record (notes written, the share rated helpful, since when), and why there is no more to know.
++final class CommunityNoteAuthorCardView: UIView {
++    private let shadowView = UIView()
++    private let backgroundView = UIView()
++    private let avatarView = UIImageView()
++    private let nameLabel = UILabel()
++    private let badgeBackground = UIView()
++    private let badgeLabel = UILabel()
++    private var statValues: [UILabel] = []
++    private var statLabels: [UILabel] = []
++    private var statSeparators: [UIView] = []
++    private let separator = UIView()
++    private let lockView = UIImageView()
++    private let explanationLabel = UILabel()
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        self.shadowView.layer.shadowColor = UIColor.black.cgColor
++        self.shadowView.layer.shadowOpacity = 0.14
++        self.shadowView.layer.shadowRadius = 24.0
++        self.shadowView.layer.shadowOffset = CGSize(width: 0.0, height: 8.0)
++        self.addSubview(self.shadowView)
++        self.backgroundView.layer.cornerRadius = 26.0
++        self.backgroundView.layer.cornerCurve = .continuous
++        self.backgroundView.clipsToBounds = true
++        self.addSubview(self.backgroundView)
++        for view in [self.avatarView, self.nameLabel, self.badgeBackground, self.separator, self.lockView, self.explanationLabel] as [UIView] {
++            self.backgroundView.addSubview(view)
++        }
++        self.badgeBackground.addSubview(self.badgeLabel)
++        self.nameLabel.textAlignment = .center
++        self.badgeLabel.textAlignment = .center
++        self.explanationLabel.numberOfLines = 0
++        self.explanationLabel.textAlignment = .center
++        for index in 0 ..< 3 {
++            let value = UILabel()
++            value.textAlignment = .center
++            let label = UILabel()
++            label.textAlignment = .center
++            self.backgroundView.addSubview(value)
++            self.backgroundView.addSubview(label)
++            self.statValues.append(value)
++            self.statLabels.append(label)
++            if index > 0 {
++                let line = UIView()
++                self.backgroundView.addSubview(line)
++                self.statSeparators.append(line)
++            }
++        }
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    /// Lays the card out `width` wide; returns its size.
++    func update(author: CommunityNoteMessageAttribute.Author, theme: PresentationTheme, width: CGFloat) -> CGSize {
++        let accent = theme.list.itemAccentColor
++        let primary = theme.list.itemPrimaryTextColor
++        let secondary = theme.list.itemSecondaryTextColor
++        self.backgroundView.backgroundColor = theme.list.itemBlocksBackgroundColor
++
++        var y: CGFloat = 22.0
++        let avatarSide: CGFloat = 68.0
++        self.avatarView.image = CommunityNoteAuthorAvatar.image(author: author, side: avatarSide)
++        self.avatarView.frame = CGRect(x: (width - avatarSide) / 2.0, y: y, width: avatarSide, height: avatarSide)
++        y += avatarSide + 10.0
++
++        self.nameLabel.attributedText = NSAttributedString(string: author.alias, attributes: [.font: UIFont.systemFont(ofSize: 21.0, weight: .bold), .foregroundColor: primary])
++        self.nameLabel.frame = CGRect(x: 16.0, y: y, width: width - 32.0, height: 26.0)
++        y += 26.0 + 6.0
++
++        self.badgeBackground.isHidden = !author.isTopWriter
++        if author.isTopWriter {
++            let badgeText = NSAttributedString(string: CommunityNotesStrings.topWriter, attributes: [.font: UIFont.systemFont(ofSize: 13.0, weight: .semibold), .foregroundColor: accent])
++            self.badgeLabel.attributedText = badgeText
++            let badgeSize = CGSize(width: ceil(badgeText.size().width) + 20.0, height: 24.0)
++            self.badgeBackground.backgroundColor = accent.withMultipliedAlpha(0.12)
++            self.badgeBackground.layer.cornerRadius = badgeSize.height / 2.0
++            self.badgeBackground.frame = CGRect(x: (width - badgeSize.width) / 2.0, y: y, width: badgeSize.width, height: badgeSize.height)
++            self.badgeLabel.frame = CGRect(origin: .zero, size: badgeSize)
++            y += badgeSize.height + 18.0
++        } else {
++            y += 12.0
++        }
++
++        // The record, in three columns.
++        let formatter = DateFormatter()
++        formatter.dateFormat = "MMM yyyy"
++        let since = formatter.string(from: Date(timeIntervalSince1970: Double(author.sinceDate)))
++        let stats: [(String, String)] = [
++            ("\(author.noteCount)", CommunityNotesStrings.authorNotes),
++            ("\(author.helpfulPercent)%", CommunityNotesStrings.authorHelpful),
++            (since, CommunityNotesStrings.authorSince)
++        ]
++        let columnWidth = floor((width - 24.0) / 3.0)
++        for (index, (value, label)) in stats.enumerated() {
++            let x = 12.0 + columnWidth * CGFloat(index)
++            self.statValues[index].attributedText = NSAttributedString(string: value, attributes: [.font: UIFont.systemFont(ofSize: 19.0, weight: .semibold), .foregroundColor: primary])
++            self.statValues[index].frame = CGRect(x: x, y: y, width: columnWidth, height: 24.0)
++            self.statLabels[index].attributedText = NSAttributedString(string: label, attributes: [.font: UIFont.systemFont(ofSize: 13.0), .foregroundColor: secondary])
++            self.statLabels[index].frame = CGRect(x: x, y: y + 25.0, width: columnWidth, height: 17.0)
++            if index > 0 {
++                let line = self.statSeparators[index - 1]
++                line.backgroundColor = theme.list.itemPlainSeparatorColor
++                line.frame = CGRect(x: x - 0.5, y: y + 6.0, width: 1.0 / UIScreen.main.scale, height: 32.0)
++            }
++        }
++        y += 42.0 + 18.0
++
++        self.separator.backgroundColor = theme.list.itemPlainSeparatorColor
++        self.separator.frame = CGRect(x: 20.0, y: y, width: width - 40.0, height: 1.0 / UIScreen.main.scale)
++        y += 14.0
++
++        // Why there is no more to know.
++        self.lockView.image = UIImage(systemName: "lock.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.0, weight: .semibold))?.withTintColor(secondary, renderingMode: .alwaysOriginal)
++        self.lockView.contentMode = .center
++        self.lockView.frame = CGRect(x: (width - 20.0) / 2.0, y: y, width: 20.0, height: 18.0)
++        y += 20.0
++        let paragraph = NSMutableParagraphStyle()
++        paragraph.alignment = .center
++        paragraph.lineSpacing = 1.0
++        let explanation = NSAttributedString(string: CommunityNotesStrings.aliasExplanation, attributes: [.font: UIFont.systemFont(ofSize: 14.0), .foregroundColor: secondary, .paragraphStyle: paragraph])
++        self.explanationLabel.attributedText = explanation
++        let explanationHeight = ceil(explanation.boundingRect(with: CGSize(width: width - 48.0, height: 200.0), options: .usesLineFragmentOrigin, context: nil).height)
++        self.explanationLabel.frame = CGRect(x: 24.0, y: y, width: width - 48.0, height: explanationHeight)
++        y += explanationHeight + 20.0
++
++        let size = CGSize(width: width, height: y)
++        self.backgroundView.frame = CGRect(origin: .zero, size: size)
++        self.shadowView.frame = CGRect(origin: .zero, size: size)
++        self.shadowView.layer.shadowPath = UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 26.0).cgPath
++        return size
++    }
++
++    /// Springs out of `point` (in the superview): from small at the row's picture to its place, the avatar a beat after.
++    func animateIn(from point: CGPoint) {
++        let offset = CGPoint(x: point.x - self.center.x, y: point.y - self.center.y)
++        self.transform = CGAffineTransform(translationX: offset.x, y: offset.y).scaledBy(x: 0.2, y: 0.2)
++        self.alpha = 0.0
++        UIView.animate(withDuration: 0.5, delay: 0.0, usingSpringWithDamping: 0.78, initialSpringVelocity: 0.0, options: [.allowUserInteraction], animations: {
++            self.transform = .identity
++        })
++        UIView.animate(withDuration: 0.16, animations: {
++            self.alpha = 1.0
++        })
++        self.avatarView.transform = CGAffineTransform(scaleX: 0.5, y: 0.5)
++        UIView.animate(withDuration: 0.55, delay: 0.08, usingSpringWithDamping: 0.55, initialSpringVelocity: 0.0, options: [], animations: {
++            self.avatarView.transform = .identity
++        })
++    }
++
++    func animateOut(completion: @escaping () -> Void) {
++        UIView.animate(withDuration: 0.2, delay: 0.0, options: [.curveEaseIn], animations: {
++            self.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
++            self.alpha = 0.0
++        }, completion: { _ in
++            completion()
++        })
++    }
++}
+diff --git a/submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNoteRatingScreen.swift b/submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNoteRatingScreen.swift
+new file mode 100644
+index 00000000..476afde9
+--- /dev/null
++++ b/submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNoteRatingScreen.swift
+@@ -0,0 +1,969 @@
++import Foundation
++import UIKit
++import Display
++import SwiftSignalKit
++import TelegramCore
++import TelegramPresentationData
++import AccountContext
++import ComponentFlow
++import ViewControllerComponent
++import SheetComponent
++import MultilineTextComponent
++import GlassBarButtonComponent
++import BundleIconComponent
++
++/// The note block under a post, handed to the rating sheet so the block itself can move into the sheet and back:
++/// pictures of it (the block without its badge, and the badge alone, both the block's size), where it is in the
++/// window, and a way to hide the real one while it is away.
++public final class CommunityNoteTransitionSource {
++    public let badgeImage: UIImage
++    public let cardImage: UIImage
++    public let frame: CGRect
++    public let cornerRadius: CGFloat
++    public let backgroundColor: UIColor
++    public let setHidden: (Bool) -> Void
++    /// The post's window, where the flight is drawn.
++    public weak var window: UIWindow?
++
++    public init(badgeImage: UIImage, cardImage: UIImage, frame: CGRect, cornerRadius: CGFloat, backgroundColor: UIColor, window: UIWindow?, setHidden: @escaping (Bool) -> Void) {
++        self.badgeImage = badgeImage
++        self.cardImage = cardImage
++        self.frame = frame
++        self.cornerRadius = cornerRadius
++        self.backgroundColor = backgroundColor
++        self.window = window
++        self.setHidden = setHidden
++    }
++}
++
++/// Where the sheet's copy of the note is, for the flight. Set by the content's layout.
++private final class CommunityNoteRatingTransitionHost {
++    weak var cardView: UIView?
++    weak var header: CommunityNotesHeaderView?
++    var cornerRadius: CGFloat = 0.0
++}
++
++/// The resting shadow of the note in the sheet, which the flight's shadow starts or ends at.
++private let communityNoteCardShadowOpacity: Float = 0.12
++
++/// The sheet's header: a faint, scattered pattern of the feature's symbols that fades out downwards, and the feature's
++/// mark in the middle, which arrives as the sheet rises.
++private final class CommunityNotesHeaderView: UIView {
++    private let patternView = UIImageView()
++    private let patternMask = CAGradientLayer()
++    private let icon = CommunityNotesIconView()
++    private var appliedSize: CGSize?
++    private var appliedColor: UIColor?
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        self.isUserInteractionEnabled = false
++
++        self.patternMask.colors = [UIColor.black.cgColor, UIColor.black.withAlphaComponent(0.0).cgColor]
++        self.patternMask.startPoint = CGPoint(x: 0.5, y: 0.25)
++        self.patternMask.endPoint = CGPoint(x: 0.5, y: 1.0)
++        self.patternView.layer.mask = self.patternMask
++        self.addSubview(self.patternView)
++
++        self.addSubview(self.icon)
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    func update(size: CGSize, sealCenter: CGPoint, color: UIColor) {
++        if self.appliedSize != size || self.appliedColor != color {
++            self.appliedSize = size
++            self.appliedColor = color
++            self.patternView.image = CommunityNotesHeaderView.generatePattern(size: size, color: color.withMultipliedAlpha(0.14))
++        }
++        self.patternView.frame = CGRect(origin: .zero, size: size)
++        self.patternMask.frame = CGRect(origin: .zero, size: size)
++        // The mark's grid keeps Telegram's padding: its drawing is about 0.7 of the side.
++        let iconSide: CGFloat = 104.0
++        self.icon.frame = CGRect(x: sealCenter.x - iconSide / 2.0, y: sealCenter.y - iconSide / 2.0, width: iconSide, height: iconSide)
++        self.icon.update(side: iconSide, color: color)
++    }
++
++    func animateIn(delay: Double) {
++        self.icon.animateIn(delay: delay)
++    }
++
++    /// Check marks, seals, quotes, people and links, scattered on a staggered grid. Seeded, so it never changes.
++    private static func generatePattern(size: CGSize, color: UIColor) -> UIImage {
++        let names = ["checkmark.seal.fill", "quote.bubble.fill", "person.2.fill", "link", "checkmark.circle.fill", "text.magnifyingglass", "checkmark"]
++        var seed: UInt64 = 0x9E3779B97F4A7C15
++        func random() -> CGFloat {
++            seed = seed &* 6364136223846793005 &+ 1442695040888963407
++            return CGFloat((seed >> 33) % 10000) / 10000.0
++        }
++        let format = UIGraphicsImageRendererFormat()
++        format.opaque = false
++        return UIGraphicsImageRenderer(size: size, format: format).image { context in
++            let c = context.cgContext
++            let step: CGFloat = 44.0
++            var row = 0
++            var y: CGFloat = 8.0
++            while y < size.height + step {
++                var x: CGFloat = row % 2 == 0 ? 10.0 : 10.0 + step / 2.0
++                while x < size.width + step {
++                    let name = names[min(names.count - 1, Int(random() * CGFloat(names.count)))]
++                    let configuration = UIImage.SymbolConfiguration(pointSize: 12.0 + random() * 8.0, weight: .semibold)
++                    if let image = UIImage(systemName: name, withConfiguration: configuration)?.withTintColor(color, renderingMode: .alwaysOriginal) {
++                        c.saveGState()
++                        c.translateBy(x: x + (random() - 0.5) * 12.0, y: y + (random() - 0.5) * 12.0)
++                        c.rotate(by: (random() - 0.5) * 0.8)
++                        image.draw(in: CGRect(x: -image.size.width / 2.0, y: -image.size.height / 2.0, width: image.size.width, height: image.size.height))
++                        c.restoreGState()
++                    }
++                    x += step
++                }
++                y += step * 0.78
++                row += 1
++            }
++        }
++    }
++}
++
++/// One of the three answers: a symbol over a short label, on a rounded tile.
++private final class CommunityNoteRatingTileView: UIControl {
++    private let iconView = UIImageView()
++    private let label = UILabel()
++    var action: (() -> Void)?
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        self.layer.cornerRadius = 18.0
++        self.layer.cornerCurve = .continuous
++        self.iconView.contentMode = .center
++        self.label.textAlignment = .center
++        self.label.font = Font.semibold(15.0)
++        self.addSubview(self.iconView)
++        self.addSubview(self.label)
++        self.addTarget(self, action: #selector(self.pressed), for: .touchUpInside)
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    @objc private func pressed() {
++        self.action?()
++    }
++
++    override var isHighlighted: Bool {
++        didSet {
++            UIView.animate(withDuration: self.isHighlighted ? 0.08 : 0.25, delay: 0.0, usingSpringWithDamping: 0.7, initialSpringVelocity: 0.0, options: [.allowUserInteraction, .beginFromCurrentState], animations: {
++                self.alpha = self.isHighlighted ? 0.7 : 1.0
++                self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.95, y: 0.95) : .identity
++            })
++        }
++    }
++
++    func update(symbol: String, title: String, background: UIColor, foreground: UIColor, size: CGSize) {
++        self.backgroundColor = background
++        self.iconView.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 22.0, weight: .semibold))?.withTintColor(foreground, renderingMode: .alwaysOriginal)
++        self.label.text = title
++        self.label.textColor = foreground
++        self.bounds = CGRect(origin: .zero, size: size)
++        self.iconView.frame = CGRect(x: 0.0, y: 12.0, width: size.width, height: 28.0)
++        self.label.frame = CGRect(x: 4.0, y: size.height - 32.0, width: size.width - 8.0, height: 20.0)
++    }
++}
++
++/// The sheet a reader rates someone else's note in: what Community Notes are, the note itself, and three answers.
++private final class CommunityNoteRatingContentComponent: Component {
++    typealias EnvironmentType = ViewControllerComponentContainer.Environment
++
++    struct Card {
++        let image: UIImage
++        let sourceSize: CGSize
++        let cornerRadius: CGFloat
++        let backgroundColor: UIColor
++    }
++
++    let noteText: String
++    let author: CommunityNoteMessageAttribute.Author?
++    let card: Card?
++    let host: CommunityNoteRatingTransitionHost
++    let rate: (CommunityNoteMessageAttribute.Rating) -> Void
++    let close: () -> Void
++
++    init(noteText: String, author: CommunityNoteMessageAttribute.Author?, card: Card?, host: CommunityNoteRatingTransitionHost, rate: @escaping (CommunityNoteMessageAttribute.Rating) -> Void, close: @escaping () -> Void) {
++        self.noteText = noteText
++        self.author = author
++        self.card = card
++        self.host = host
++        self.rate = rate
++        self.close = close
++    }
++
++    static func ==(lhs: CommunityNoteRatingContentComponent, rhs: CommunityNoteRatingContentComponent) -> Bool {
++        return lhs.noteText == rhs.noteText && lhs.author == rhs.author && lhs.card?.image === rhs.card?.image && lhs.host === rhs.host
++    }
++
++    final class View: UIView {
++        private let header = CommunityNotesHeaderView()
++        private let closeButton = ComponentView<Empty>()
++        private let title = ComponentView<Empty>()
++
++        // The note: the post's own block, enlarged (with a source), or drawn here (without one).
++        private let cardShadowView = UIView()
++        private let cardView = UIView()
++        private let cardImageView = UIImageView()
++        private let quoteBackground = UIView()
++        private let quoteBar = UIView()
++        private let quoteTitle = ComponentView<Empty>()
++        private let quoteText = ComponentView<Empty>()
++
++        private var rowIcons: [UIImageView] = []
++        private var rowTitles: [ComponentView<Empty>] = []
++        private var rowTexts: [ComponentView<Empty>] = []
++        private var tiles: [CommunityNoteRatingTileView] = []
++        /// The first row, when the writer is known: their alias, which opens their card.
++        private let authorRowButton = HighlightTrackingButton()
++        private let authorChevron = UIImageView()
++        private var authorCard: CommunityNoteAuthorCardView?
++        private var authorCardDim: UIView?
++        private var authorRowFrame: CGRect = .zero
++        private var cardArea: CGRect = .zero
++        private weak var lastTheme: PresentationTheme?
++        private var lastAuthor: CommunityNoteMessageAttribute.Author?
++
++        override init(frame: CGRect) {
++            super.init(frame: frame)
++
++            self.addSubview(self.header)
++
++            self.cardView.clipsToBounds = true
++            self.cardView.layer.cornerCurve = .continuous
++            self.cardImageView.contentMode = .scaleToFill
++            self.cardView.addSubview(self.cardImageView)
++            self.cardShadowView.layer.shadowColor = UIColor.black.cgColor
++            self.cardShadowView.layer.shadowOpacity = communityNoteCardShadowOpacity
++            self.cardShadowView.layer.shadowRadius = 14.0
++            self.cardShadowView.layer.shadowOffset = CGSize(width: 0.0, height: 4.0)
++            self.cardShadowView.addSubview(self.cardView)
++            self.addSubview(self.cardShadowView)
++
++            self.quoteBackground.layer.cornerRadius = 14.0
++            self.quoteBackground.clipsToBounds = true
++            self.addSubview(self.quoteBackground)
++            self.quoteBackground.addSubview(self.quoteBar)
++
++            for _ in 0 ..< 3 {
++                let icon = UIImageView()
++                icon.contentMode = .center
++                self.addSubview(icon)
++                self.rowIcons.append(icon)
++                self.rowTitles.append(ComponentView<Empty>())
++                self.rowTexts.append(ComponentView<Empty>())
++                let tile = CommunityNoteRatingTileView()
++                self.addSubview(tile)
++                self.tiles.append(tile)
++            }
++
++            self.authorChevron.image = UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.0, weight: .semibold))?.withRenderingMode(.alwaysTemplate)
++            self.authorChevron.contentMode = .center
++            self.addSubview(self.authorChevron)
++            self.addSubview(self.authorRowButton)
++            self.authorRowButton.addTarget(self, action: #selector(self.authorRowPressed), for: .touchUpInside)
++            self.authorRowButton.highligthedChanged = { [weak self] highlighted in
++                guard let self else {
++                    return
++                }
++                let alpha: CGFloat = highlighted ? 0.5 : 1.0
++                for view in [self.rowIcons[0], self.rowTitles[0].view, self.rowTexts[0].view, self.authorChevron].compactMap({ $0 }) {
++                    if highlighted {
++                        view.alpha = alpha
++                    } else {
++                        UIView.animate(withDuration: 0.2, animations: { view.alpha = alpha })
++                    }
++                }
++            }
++        }
++
++        /// The writer's card springs out of their row, over the sheet; a tap anywhere puts it back.
++        @objc private func authorRowPressed() {
++            guard self.authorCard == nil, let author = self.lastAuthor, let theme = self.lastTheme else {
++                return
++            }
++            let dim = UIView(frame: self.bounds)
++            dim.backgroundColor = theme.list.modalBlocksBackgroundColor.withAlphaComponent(0.72)
++            dim.alpha = 0.0
++            dim.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.authorCardTapped)))
++            self.addSubview(dim)
++            self.authorCardDim = dim
++
++            let card = CommunityNoteAuthorCardView()
++            let size = card.update(author: author, theme: theme, width: self.cardArea.width)
++            card.bounds = CGRect(origin: .zero, size: size)
++            card.center = self.authorCardCenter(height: size.height)
++            card.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.authorCardTapped)))
++            self.addSubview(card)
++            self.authorCard = card
++
++            UIView.animate(withDuration: 0.22, animations: { dim.alpha = 1.0 })
++            card.animateIn(from: CGPoint(x: self.authorRowFrame.minX + 15.0, y: self.authorRowFrame.midY))
++        }
++
++        /// Over the rows and the answers, its bottom no lower than the answers' (clear of the sheet's rounded corners).
++        private func authorCardCenter(height: CGFloat) -> CGPoint {
++            return CGPoint(x: self.cardArea.midX, y: min(self.cardArea.midY, self.cardArea.maxY - height / 2.0))
++        }
++
++        @objc private func authorCardTapped() {
++            guard let card = self.authorCard, let dim = self.authorCardDim else {
++                return
++            }
++            self.authorCard = nil
++            self.authorCardDim = nil
++            UIView.animate(withDuration: 0.2, animations: { dim.alpha = 0.0 }, completion: { _ in dim.removeFromSuperview() })
++            card.animateOut(completion: { card.removeFromSuperview() })
++        }
++
++        required init?(coder: NSCoder) {
++            fatalError("init(coder:) has not been implemented")
++        }
++
++        private func place(_ componentView: ComponentView<Empty>, frame: CGRect, transition: ComponentTransition, in parent: UIView? = nil) {
++            if let view = componentView.view {
++                if view.superview == nil {
++                    (parent ?? self).addSubview(view)
++                }
++                transition.setFrame(view: view, frame: frame)
++            }
++        }
++
++        func update(component: CommunityNoteRatingContentComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<EnvironmentType>, transition: ComponentTransition) -> CGSize {
++            let environment = environment[EnvironmentType.self].value
++            let theme = environment.theme
++            let accent = theme.list.itemAccentColor
++
++            self.backgroundColor = .clear
++
++            let sideInset: CGFloat = 24.0
++            let contentWidth = max(1.0, availableSize.width - sideInset * 2.0)
++
++            let headerHeight: CGFloat = 150.0
++            self.header.frame = CGRect(x: 0.0, y: 0.0, width: availableSize.width, height: headerHeight)
++            self.header.update(size: CGSize(width: availableSize.width, height: headerHeight), sealCenter: CGPoint(x: availableSize.width / 2.0, y: 82.0), color: accent)
++            component.host.header = self.header
++
++            // The glass close button every sheet has, top left.
++            let closeButtonSize = self.closeButton.update(
++                transition: .immediate,
++                component: AnyComponent(GlassBarButtonComponent(
++                    size: CGSize(width: 44.0, height: 44.0),
++                    backgroundColor: nil,
++                    isDark: theme.overallDarkAppearance,
++                    state: .glass,
++                    component: AnyComponentWithIdentity(id: "close", component: AnyComponent(
++                        BundleIconComponent(
++                            name: "Navigation/Close",
++                            tintColor: theme.chat.inputPanel.panelControlColor
++                        )
++                    )),
++                    action: { _ in
++                        component.close()
++                    }
++                )),
++                environment: {},
++                containerSize: CGSize(width: 44.0, height: 44.0)
++            )
++            self.place(self.closeButton, frame: CGRect(origin: CGPoint(x: environment.safeInsets.left + 16.0, y: 16.0), size: closeButtonSize), transition: transition)
++
++            var contentHeight: CGFloat = headerHeight - 14.0
++            let titleSize = self.title.update(
++                transition: transition,
++                component: AnyComponent(MultilineTextComponent(
++                    text: .plain(NSAttributedString(string: CommunityNotesStrings.ratingTitle, font: Font.bold(24.0), textColor: theme.list.itemPrimaryTextColor)),
++                    horizontalAlignment: .center,
++                    maximumNumberOfLines: 1
++                )),
++                environment: {},
++                containerSize: CGSize(width: contentWidth, height: 100.0)
++            )
++            self.place(self.title, frame: CGRect(origin: CGPoint(x: floorToScreenPixels((availableSize.width - titleSize.width) / 2.0), y: contentHeight), size: titleSize), transition: transition)
++            contentHeight += titleSize.height + 18.0
++
++            // The note.
++            let noteFrame: CGRect
++            if let card = component.card {
++                // The post's own block, scaled up as a whole: the flight from the post is one picture growing.
++                let scale = min(contentWidth / card.sourceSize.width, 1.18)
++                let size = CGSize(width: floor(card.sourceSize.width * scale), height: floor(card.sourceSize.height * scale))
++                noteFrame = CGRect(origin: CGPoint(x: floorToScreenPixels((availableSize.width - size.width) / 2.0), y: contentHeight), size: size)
++                let cornerRadius = card.cornerRadius * scale
++                self.cardShadowView.isHidden = false
++                self.quoteBackground.isHidden = true
++                self.cardView.backgroundColor = card.backgroundColor
++                self.cardView.layer.cornerRadius = cornerRadius
++                self.cardImageView.image = card.image
++                transition.setFrame(view: self.cardShadowView, frame: noteFrame)
++                self.cardShadowView.layer.shadowPath = UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: cornerRadius).cgPath
++                self.cardView.frame = CGRect(origin: .zero, size: size)
++                self.cardImageView.frame = CGRect(origin: .zero, size: size)
++                component.host.cardView = self.cardShadowView
++                component.host.cornerRadius = cornerRadius
++            } else {
++                // No block to take (the rating was opened from the menu): the note, drawn as the block is.
++                self.cardShadowView.isHidden = true
++                self.quoteBackground.isHidden = false
++                let quoteInsets = UIEdgeInsets(top: 11.0, left: 16.0, bottom: 12.0, right: 14.0)
++                let quoteTextWidth = contentWidth - quoteInsets.left - quoteInsets.right
++                let quoteTitleSize = self.quoteTitle.update(
++                    transition: transition,
++                    component: AnyComponent(MultilineTextComponent(
++                        text: .plain(NSAttributedString(string: CommunityNotesStrings.title, font: Font.semibold(15.0), textColor: accent)),
++                        maximumNumberOfLines: 1
++                    )),
++                    environment: {},
++                    containerSize: CGSize(width: quoteTextWidth, height: 100.0)
++                )
++                let quoteTextSize = self.quoteText.update(
++                    transition: transition,
++                    component: AnyComponent(MultilineTextComponent(
++                        text: .plain(NSAttributedString(string: component.noteText, font: Font.regular(15.0), textColor: theme.list.itemPrimaryTextColor)),
++                        maximumNumberOfLines: 6,
++                        lineSpacing: 0.1
++                    )),
++                    environment: {},
++                    containerSize: CGSize(width: quoteTextWidth, height: 400.0)
++                )
++                noteFrame = CGRect(x: sideInset, y: contentHeight, width: contentWidth, height: quoteInsets.top + quoteTitleSize.height + 3.0 + quoteTextSize.height + quoteInsets.bottom)
++                self.quoteBackground.backgroundColor = accent.withMultipliedAlpha(0.1)
++                self.quoteBar.backgroundColor = accent
++                transition.setFrame(view: self.quoteBackground, frame: noteFrame)
++                transition.setFrame(view: self.quoteBar, frame: CGRect(x: 0.0, y: 0.0, width: 4.0, height: noteFrame.height))
++                self.place(self.quoteTitle, frame: CGRect(origin: CGPoint(x: quoteInsets.left, y: quoteInsets.top), size: quoteTitleSize), transition: transition, in: self.quoteBackground)
++                self.place(self.quoteText, frame: CGRect(origin: CGPoint(x: quoteInsets.left, y: quoteInsets.top + quoteTitleSize.height + 3.0), size: quoteTextSize), transition: transition, in: self.quoteBackground)
++                component.host.cardView = self.quoteBackground
++                component.host.cornerRadius = self.quoteBackground.layer.cornerRadius
++            }
++            contentHeight = noteFrame.maxY + 24.0
++
++            // What Community Notes are, in three lines.
++            let rows: [(String, String, String)] = [
++                ("person.2.fill", CommunityNotesStrings.explainReadersTitle, CommunityNotesStrings.explainReadersText),
++                ("checkmark.seal.fill", CommunityNotesStrings.explainAgreeTitle, CommunityNotesStrings.explainAgreeText),
++                ("link", CommunityNotesStrings.explainSourcesTitle, CommunityNotesStrings.explainSourcesText)
++            ]
++            let iconColumn: CGFloat = 40.0
++            self.lastTheme = theme
++            self.lastAuthor = component.author
++            let rowsTop = contentHeight
++            for (index, (symbol, title, text)) in rows.enumerated() {
++                let author = index == 0 ? component.author : nil
++                let title = author.flatMap({ "Written by \($0.alias)" }) ?? title
++                let text = author.flatMap({ ($0.isTopWriter ? "\(CommunityNotesStrings.topWriter): " : "") + CommunityNotesStrings.authorRecord($0) }) ?? text
++                let textX = sideInset + iconColumn
++                let textWidth = contentWidth - iconColumn
++                let titleSize = self.rowTitles[index].update(
++                    transition: transition,
++                    component: AnyComponent(MultilineTextComponent(
++                        text: .plain(NSAttributedString(string: title, font: Font.semibold(15.0), textColor: theme.list.itemPrimaryTextColor)),
++                        maximumNumberOfLines: 1
++                    )),
++                    environment: {},
++                    containerSize: CGSize(width: textWidth, height: 100.0)
++                )
++                let textSize = self.rowTexts[index].update(
++                    transition: transition,
++                    component: AnyComponent(MultilineTextComponent(
++                        text: .plain(NSAttributedString(string: text, font: Font.regular(14.0), textColor: theme.list.itemSecondaryTextColor)),
++                        maximumNumberOfLines: 0,
++                        lineSpacing: 0.1
++                    )),
++                    environment: {},
++                    containerSize: CGSize(width: textWidth, height: 200.0)
++                )
++                let icon = self.rowIcons[index]
++                if let author {
++                    // The alias's own picture, where the row's symbol would be.
++                    icon.image = CommunityNoteAuthorAvatar.image(author: author, side: 30.0)
++                    icon.frame = CGRect(x: sideInset - 1.0, y: contentHeight + 2.0, width: 30.0, height: 30.0)
++                } else {
++                    icon.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 19.0, weight: .semibold))?.withTintColor(accent, renderingMode: .alwaysOriginal)
++                    icon.frame = CGRect(x: sideInset, y: contentHeight, width: 28.0, height: 28.0)
++                }
++                self.place(self.rowTitles[index], frame: CGRect(origin: CGPoint(x: textX, y: contentHeight), size: titleSize), transition: transition)
++                self.place(self.rowTexts[index], frame: CGRect(origin: CGPoint(x: textX, y: contentHeight + titleSize.height + 1.0), size: textSize), transition: transition)
++                if index == 0 {
++                    self.authorRowFrame = CGRect(x: sideInset, y: contentHeight - 6.0, width: contentWidth, height: titleSize.height + 1.0 + textSize.height + 12.0)
++                }
++                contentHeight += titleSize.height + 1.0 + textSize.height + (index == rows.count - 1 ? 0.0 : 14.0)
++            }
++            contentHeight += 24.0
++            self.authorRowButton.isHidden = component.author == nil
++            self.authorChevron.isHidden = component.author == nil
++            self.authorRowButton.frame = self.authorRowFrame
++            self.authorChevron.tintColor = theme.list.itemSecondaryTextColor.withMultipliedAlpha(0.6)
++            self.authorChevron.frame = CGRect(x: self.authorRowFrame.maxX - 16.0, y: self.authorRowFrame.midY - 10.0, width: 16.0, height: 20.0)
++
++            // The answers, side by side.
++            let tileSpacing: CGFloat = 10.0
++            let tileSize = CGSize(width: floor((contentWidth - tileSpacing * 2.0) / 3.0), height: 78.0)
++            // Plain answers, none picked in advance: a tap rates the note and closes the sheet.
++            let answers: [(String, String, CommunityNoteMessageAttribute.Rating)] = [
++                ("hand.thumbsup.fill", CommunityNotesStrings.ratingHelpful, .helpful),
++                ("circle.lefthalf.filled", CommunityNotesStrings.ratingSomewhat, .somewhatHelpful),
++                ("hand.thumbsdown.fill", CommunityNotesStrings.ratingNotHelpful, .notHelpful)
++            ]
++            for (index, (symbol, title, rating)) in answers.enumerated() {
++                let tile = self.tiles[index]
++                tile.update(
++                    symbol: symbol,
++                    title: title,
++                    background: theme.list.itemPrimaryTextColor.withMultipliedAlpha(0.07),
++                    foreground: theme.list.itemPrimaryTextColor,
++                    size: tileSize
++                )
++                tile.center = CGPoint(x: sideInset + (tileSize.width + tileSpacing) * CGFloat(index) + tileSize.width / 2.0, y: contentHeight + tileSize.height / 2.0)
++                tile.action = {
++                    component.rate(rating)
++                }
++            }
++            contentHeight += tileSize.height
++            // The writer's card sits over the rows and the answers.
++            self.cardArea = CGRect(x: sideInset, y: rowsTop - 8.0, width: contentWidth, height: contentHeight - rowsTop + 8.0)
++            if let card = self.authorCard {
++                card.center = self.authorCardCenter(height: card.bounds.height)
++                self.authorCardDim?.frame = CGRect(origin: .zero, size: CGSize(width: availableSize.width, height: contentHeight + 200.0))
++            }
++            contentHeight += max(30.0, environment.safeInsets.bottom + 8.0)
++
++            return CGSize(width: availableSize.width, height: contentHeight)
++        }
++    }
++
++    func makeView() -> View {
++        return View(frame: CGRect())
++    }
++
++    func update(view: View, availableSize: CGSize, state: EmptyComponentState, environment: Environment<EnvironmentType>, transition: ComponentTransition) -> CGSize {
++        return view.update(component: self, availableSize: availableSize, state: state, environment: environment, transition: transition)
++    }
++}
++
++/// How the note is picked up and put down: it rises (scales up, tilts, lifts off with a deeper shadow) over
++/// `riseEnd` seconds, floats until `dropStart`, then drops into place on an underdamped spring, dipping just below
++/// its resting size and settling.
++private struct CommunityNoteLift {
++    var riseEnd: Double
++    var dropStart: Double
++    /// Radians at the top of the lift; the drop swings it back through zero.
++    var tilt: CGFloat
++
++    static let scale: CGFloat = 0.06
++    static let height: CGFloat = 14.0
++    static let dampingRatio: Double = 0.45
++    static let angularFrequency: Double = 22.0
++    /// The bounce is under a point (0.05 of the lift) by then; the last keyframe puts it to rest.
++    static let settleTime: Double = 0.34
++
++    var duration: Double {
++        return self.dropStart + CommunityNoteLift.settleTime
++    }
++
++    /// 0 on the post or in the sheet, 1 at the top of the lift; below 0 while it bounces after the drop.
++    func amount(at t: Double) -> CGFloat {
++        if t <= 0.0 {
++            return 0.0
++        }
++        if t < self.riseEnd {
++            let p = t / self.riseEnd
++            return CGFloat(1.0 - pow(1.0 - p, 3.0))
++        }
++        if t < self.dropStart {
++            return 1.0
++        }
++        let tau = t - self.dropStart
++        let zeta = CommunityNoteLift.dampingRatio
++        let omega = CommunityNoteLift.angularFrequency
++        let dampedOmega = omega * sqrt(1.0 - zeta * zeta)
++        return CGFloat(exp(-zeta * omega * tau) * (cos(dampedOmega * tau) + zeta * omega / dampedOmega * sin(dampedOmega * tau)))
++    }
++}
++
++/// The note block in flight between the post and the sheet: one picture of it that moves and scales as a whole.
++/// The block's badge is a second picture on top, of the badge alone, that fades: the sheet's copy has none. It
++/// lives in the window, above the sheet, so it outlasts the sheet.
++///
++/// Two layers of motion. The view itself travels: on the way in, on the sheet's own curve, started with the
++/// sheet's rise, so it covers the same fraction of its way as the sheet in every frame and lands with it (curves of
++/// its own arrived early and waited while the sheet slid in under it); on the way back, where nothing needs to keep
++/// pace with it, on a spring. Inside it, `liftView` is picked up and put down (`CommunityNoteLift`). All of it is
++/// Core Animation, run by the render server: on every frame the screen draws, and never stalled by the main thread.
++private final class CommunityNoteFlightView: UIView {
++    /// The sheet's own: `SheetComponent` rises on exactly this (UIKit's keyboard curve, 0.4 s).
++    static let sheetTransition = ContainedViewLayoutTransition.animated(duration: 0.4, curve: .spring)
++
++    private let liftView = UIView()
++    private let clipView = UIView()
++    private let cardImageView = UIImageView()
++    private let badgeImageView = UIImageView()
++
++    init(size: CGSize, source: CommunityNoteTransitionSource, cornerRadius: CGFloat) {
++        super.init(frame: CGRect(origin: .zero, size: size))
++        self.isUserInteractionEnabled = false
++
++        self.liftView.frame = self.bounds
++        self.liftView.layer.shadowColor = UIColor.black.cgColor
++        self.liftView.layer.shadowPath = UIBezierPath(roundedRect: self.bounds, cornerRadius: cornerRadius).cgPath
++        self.addSubview(self.liftView)
++
++        self.clipView.frame = self.bounds
++        self.clipView.clipsToBounds = true
++        self.clipView.layer.cornerRadius = cornerRadius
++        self.clipView.layer.cornerCurve = .continuous
++        self.clipView.backgroundColor = source.backgroundColor
++        self.liftView.addSubview(self.clipView)
++
++        for (view, image) in [(self.cardImageView, source.cardImage), (self.badgeImageView, source.badgeImage)] {
++            view.image = image
++            view.contentMode = .scaleToFill
++            view.frame = self.bounds
++            self.clipView.addSubview(view)
++        }
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    /// Travels from `from` to `to` (centres, and scales of its own size) while being picked up and put down.
++    /// `withSheet`: on the sheet's curve (the way in). Otherwise on a spring, starting at `velocity` (points per
++    /// second, down positive: a released drag's), so a note let go of while moving down slows and curves back up.
++    /// `completion` runs once it has settled.
++    func fly(from: (CGPoint, CGFloat), to: (CGPoint, CGFloat), withSheet: Bool, velocity: CGFloat = 0.0, lift: CommunityNoteLift, shadow: (Float, Float), badgeAlpha: (CGFloat, CGFloat), completion: @escaping () -> Void) {
++        UIView.performWithoutAnimation {
++            self.center = from.0
++            self.transform = CGAffineTransform(scaleX: from.1, y: from.1)
++        }
++        let travel = {
++            self.center = to.0
++            self.transform = CGAffineTransform(scaleX: to.1, y: to.1)
++        }
++        if withSheet {
++            CommunityNoteFlightView.sheetTransition.animateView(travel)
++        } else {
++            // UIKit's spring velocity is in distances per second, positive towards the end value.
++            let distance = to.0.y - from.0.y
++            let normalizedVelocity = abs(distance) > 1.0 ? max(-30.0, min(30.0, velocity / distance)) : 0.0
++            UIView.animate(withDuration: 0.6, delay: 0.0, usingSpringWithDamping: 0.82, initialSpringVelocity: normalizedVelocity, options: [], animations: travel)
++        }
++
++        self.badgeImageView.alpha = badgeAlpha.1
++        self.badgeImageView.layer.animateAlpha(from: badgeAlpha.0, to: badgeAlpha.1, duration: 0.2)
++
++        CATransaction.begin()
++        CATransaction.setCompletionBlock(completion)
++        self.animateLift(lift, shadow: shadow)
++        CATransaction.commit()
++    }
++
++    /// The lift as keyframes sampled at 120 Hz: the spring is computed here, played by the render server.
++    private func animateLift(_ lift: CommunityNoteLift, shadow: (Float, Float)) {
++        let duration = lift.duration
++        let steps = max(2, Int(duration * 120.0))
++        var transforms: [NSValue] = []
++        var opacities: [NSNumber] = []
++        var radii: [NSNumber] = []
++        var offsets: [NSValue] = []
++        for i in 0 ... steps {
++            let t = duration * Double(i) / Double(steps)
++            let x = lift.amount(at: t)
++            var transform = CATransform3DMakeTranslation(0.0, -CommunityNoteLift.height * x, 0.0)
++            transform = CATransform3DRotate(transform, lift.tilt * x, 0.0, 0.0, 1.0)
++            transform = CATransform3DScale(transform, 1.0 + CommunityNoteLift.scale * x, 1.0 + CommunityNoteLift.scale * x, 1.0)
++            transforms.append(NSValue(caTransform3D: transform))
++            // From the shadow it leaves to the one it lands in, deeper the higher it is.
++            let handover = Float(min(1.0, t / (lift.dropStart + 0.12)))
++            let raised = Float(max(0.0, x))
++            opacities.append(NSNumber(value: shadow.0 + (shadow.1 - shadow.0) * handover + 0.14 * raised))
++            radii.append(NSNumber(value: 14.0 + 12.0 * Double(raised)))
++            offsets.append(NSValue(cgSize: CGSize(width: 0.0, height: 4.0 + 10.0 * CGFloat(raised))))
++        }
++        let layer = self.liftView.layer
++        layer.transform = CATransform3DIdentity
++        layer.shadowOpacity = shadow.1
++        layer.shadowRadius = 14.0
++        layer.shadowOffset = CGSize(width: 0.0, height: 4.0)
++        for (keyPath, values) in [("transform", transforms as [Any]), ("shadowOpacity", opacities), ("shadowRadius", radii), ("shadowOffset", offsets)] {
++            let animation = CAKeyframeAnimation(keyPath: keyPath)
++            animation.values = values
++            animation.duration = duration
++            animation.calculationMode = .linear
++            layer.add(animation, forKey: "lift." + keyPath)
++        }
++    }
++}
++
++private final class CommunityNoteRatingScreenComponent: Component {
++    typealias EnvironmentType = ViewControllerComponentContainer.Environment
++
++    let noteText: String
++    let author: CommunityNoteMessageAttribute.Author?
++    let transitionSource: CommunityNoteTransitionSource?
++    let rate: (CommunityNoteMessageAttribute.Rating) -> Void
++
++    init(noteText: String, author: CommunityNoteMessageAttribute.Author?, transitionSource: CommunityNoteTransitionSource?, rate: @escaping (CommunityNoteMessageAttribute.Rating) -> Void) {
++        self.noteText = noteText
++        self.author = author
++        self.transitionSource = transitionSource
++        self.rate = rate
++    }
++
++    static func ==(lhs: CommunityNoteRatingScreenComponent, rhs: CommunityNoteRatingScreenComponent) -> Bool {
++        return lhs.noteText == rhs.noteText && lhs.author == rhs.author && lhs.transitionSource === rhs.transitionSource
++    }
++
++    final class View: UIView {
++        private let sheet = ComponentView<(EnvironmentType, SheetComponentEnvironment)>()
++        private let animateOut = ActionSlot<Action<Void>>()
++        private let host = CommunityNoteRatingTransitionHost()
++
++        private var component: CommunityNoteRatingScreenComponent?
++        private var environment: EnvironmentType?
++        private var didFlyIn = false
++        private var didAnimateMark = false
++        private var didFlyBack = false
++        private var pendingFlyIn: CommunityNoteTransitionSource?
++        private weak var flyInFlight: UIView?
++
++        override func didMoveToWindow() {
++            super.didMoveToWindow()
++
++            if self.window != nil, let source = self.pendingFlyIn {
++                self.pendingFlyIn = nil
++                self.flyIn(source: source)
++            }
++        }
++
++        /// The post's block moves into the sheet and grows to the sheet's copy of it, which is the same picture.
++        ///
++        /// It starts in the same transaction as the sheet's rise and runs the same UIKit curve for the same time, so
++        /// it covers the same fraction of its way as the sheet does in every frame and lands with it. (Curves of its
++        /// own arrived before the sheet and waited, or pulled the note down towards the sheet in the first frames.)
++        private func flyIn(source: CommunityNoteTransitionSource) {
++            guard let cardView = self.host.cardView, let window = self.window ?? source.window else {
++                return
++            }
++            // The sheet's rise has set its final layout already (only its presentation is still below the screen).
++            let target = cardView.convert(cardView.bounds, to: nil)
++            let sourceScale = source.frame.width / max(1.0, target.width)
++            cardView.alpha = 0.0
++
++            let flight = CommunityNoteFlightView(size: target.size, source: source, cornerRadius: self.host.cornerRadius)
++            window.addSubview(flight)
++            self.flyInFlight = flight
++            source.setHidden(true)
++            // Picked up off the post at once; the drop starts just before the sheet arrives (0.4 s), so the note falls
++            // into its place as the sheet lands under it.
++            flight.fly(
++                from: (CGPoint(x: source.frame.midX, y: source.frame.midY), sourceScale),
++                to: (CGPoint(x: target.midX, y: target.midY), 1.0),
++                withSheet: true,
++                lift: CommunityNoteLift(riseEnd: 0.2, dropStart: 0.28, tilt: -0.045),
++                shadow: (0.0, communityNoteCardShadowOpacity),
++                badgeAlpha: (1.0, 0.0),
++                completion: { [weak self, weak flight, weak cardView] in
++                    guard let flight, flight.superview != nil else {
++                        return
++                    }
++                    flight.removeFromSuperview()
++                    if self?.didFlyBack != true {
++                        cardView?.alpha = 1.0
++                    }
++                }
++            )
++        }
++
++        /// The note goes back into the post as the sheet goes down. `completion` runs once it has landed.
++        private func flyBack(source: CommunityNoteTransitionSource, velocity: CGFloat = 0.0, completion: @escaping () -> Void) {
++            guard let cardView = self.host.cardView, let window = self.window ?? source.window else {
++                source.setHidden(false)
++                completion()
++                return
++            }
++            // The sheet is at rest, so its copy's place is its model frame. The sheet drops away on its own; the note
++            // goes straight back to the post on the curve it came on.
++            var from = cardView.convert(cardView.bounds, to: nil)
++            // Closed while the note was still flying in: it leaves from where that flight is now, which goes.
++            if let flyInFlight = self.flyInFlight, flyInFlight.superview != nil, let presented = flyInFlight.layer.presentation() {
++                from = CGRect(x: presented.position.x - from.width / 2.0, y: presented.position.y - from.height / 2.0, width: from.width, height: from.height)
++                flyInFlight.removeFromSuperview()
++            }
++            let sourceScale = source.frame.width / max(1.0, from.width)
++            cardView.alpha = 0.0
++
++            let flight = CommunityNoteFlightView(size: from.size, source: source, cornerRadius: self.host.cornerRadius)
++            window.addSubview(flight)
++            // Picked up out of the sheet, carried back on a spring, dropped into the post as it gets there.
++            flight.fly(
++                from: (CGPoint(x: from.midX, y: from.midY), 1.0),
++                to: (CGPoint(x: source.frame.midX, y: source.frame.midY), sourceScale),
++                withSheet: false,
++                velocity: velocity,
++                lift: CommunityNoteLift(riseEnd: 0.14, dropStart: 0.24, tilt: 0.045),
++                shadow: (communityNoteCardShadowOpacity, 0.0),
++                badgeAlpha: (0.0, 1.0),
++                completion: { [weak flight] in
++                    source.setHidden(false)
++                    flight?.removeFromSuperview()
++                    completion()
++                }
++            )
++        }
++
++        /// A drag released far or fast enough: the sheet slides out on its own and only then asks to be dismissed (not
++        /// animated), so the note leaves for the post now, from where the finger let go of it. Waiting for that ask
++        /// left a hole in the post while the sheet slid out, and the note popped back into it at the end.
++        private func willDismissByDrag() {
++            guard let source = self.component?.transitionSource, !self.didFlyBack else {
++                return
++            }
++            self.didFlyBack = true
++            // The finger's speed as it let go, from the sheet's own drag (still ending, so its velocity holds).
++            var scrollView: UIView? = self.host.cardView
++            while let view = scrollView, !(view is UIScrollView) {
++                scrollView = view.superview
++            }
++            let velocity = (scrollView as? UIScrollView)?.panGestureRecognizer.velocity(in: nil).y ?? 0.0
++            self.flyBack(source: source, velocity: velocity, completion: {})
++        }
++
++        private func dismiss(animated: Bool, rating: CommunityNoteMessageAttribute.Rating? = nil) {
++            guard let component = self.component, let controller = self.environment?.controller else {
++                return
++            }
++            let applyRating = {
++                if let rating {
++                    component.rate(rating)
++                }
++            }
++            if let source = component.transitionSource, !self.didFlyBack {
++                self.didFlyBack = true
++                // The rating lands after the note does, so the badge is seen to change under the post. Not animated
++                // (the sheet dragged all the way off), the note still goes back, from wherever its copy is now.
++                self.flyBack(source: source, completion: {
++                    Queue.mainQueue().after(0.04, applyRating)
++                })
++            } else {
++                applyRating()
++            }
++            if animated {
++                self.animateOut.invoke(Action { _ in
++                    controller()?.dismiss(completion: nil)
++                })
++            } else {
++                controller()?.dismiss(animated: false, completion: nil)
++            }
++        }
++
++        func update(component: CommunityNoteRatingScreenComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<EnvironmentType>, transition: ComponentTransition) -> CGSize {
++            self.component = component
++            let environment = environment[EnvironmentType.self].value
++            self.environment = environment
++
++            let theme = environment.theme
++            let card = component.transitionSource.flatMap { source in
++                CommunityNoteRatingContentComponent.Card(image: source.cardImage, sourceSize: source.frame.size, cornerRadius: source.cornerRadius, backgroundColor: source.backgroundColor)
++            }
++            let sheetSize = self.sheet.update(
++                transition: transition,
++                component: AnyComponent(SheetComponent<EnvironmentType>(
++                    content: AnyComponent<EnvironmentType>(CommunityNoteRatingContentComponent(
++                        noteText: component.noteText,
++                        author: component.author,
++                        card: card,
++                        host: self.host,
++                        rate: { [weak self] rating in
++                            self?.dismiss(animated: true, rating: rating)
++                        },
++                        close: { [weak self] in
++                            self?.dismiss(animated: true)
++                        }
++                    )),
++                    style: .glass,
++                    backgroundColor: .color(theme.list.modalBlocksBackgroundColor),
++                    followContentSizeChanges: true,
++                    clipsContent: true,
++                    animateOut: self.animateOut,
++                    willDismiss: { [weak self] in
++                        self?.willDismissByDrag()
++                    }
++                )),
++                environment: {
++                    environment
++                    SheetComponentEnvironment(
++                        metrics: environment.metrics,
++                        deviceMetrics: environment.deviceMetrics,
++                        isDisplaying: environment.isVisible,
++                        isCentered: environment.presentsFloatingPanels,
++                        hasInputHeight: !environment.inputHeight.isZero,
++                        regularMetricsSize: CGSize(width: 430.0, height: 900.0),
++                        dismiss: { [weak self] animated in
++                            self?.dismiss(animated: animated)
++                        }
++                    )
++                },
++                containerSize: availableSize
++            )
++            if let sheetView = self.sheet.view {
++                if sheetView.superview == nil {
++                    self.addSubview(sheetView)
++                }
++                transition.setFrame(view: sheetView, frame: CGRect(origin: .zero, size: sheetSize))
++            }
++
++            // The mark arrives as the sheet comes up under it (the rise takes 0.4 s), however the sheet was opened.
++            if environment.isVisible, !self.didAnimateMark, let header = self.host.header {
++                self.didAnimateMark = true
++                header.animateIn(delay: 0.16)
++            }
++
++            // The sheet starts rising in the update that first sees it visible; the note leaves the post with it.
++            if environment.isVisible, !self.didFlyIn, let source = component.transitionSource {
++                self.didFlyIn = true
++                if self.window != nil {
++                    self.flyIn(source: source)
++                } else {
++                    // The sheet becomes visible before its view is in the window, where the note's place in the
++                    // window can be read: the flight starts as the view enters it, before a frame is drawn.
++                    self.pendingFlyIn = source
++                }
++            }
++
++            return availableSize
++        }
++    }
++
++    func makeView() -> View {
++        return View(frame: CGRect())
++    }
++
++    func update(view: View, availableSize: CGSize, state: EmptyComponentState, environment: Environment<EnvironmentType>, transition: ComponentTransition) -> CGSize {
++        return view.update(component: self, availableSize: availableSize, state: state, environment: environment, transition: transition)
++    }
++}
++
++public final class CommunityNoteRatingScreen: ViewControllerComponentContainer {
++    public init(context: AccountContext, noteText: String, author: CommunityNoteMessageAttribute.Author? = nil, transitionSource: CommunityNoteTransitionSource? = nil, rate: @escaping (CommunityNoteMessageAttribute.Rating) -> Void) {
++        super.init(
++            context: context,
++            component: CommunityNoteRatingScreenComponent(noteText: noteText, author: author, transitionSource: transitionSource, rate: rate),
++            navigationBarAppearance: .none,
++            statusBarStyle: .ignore,
++            theme: .default
++        )
++
++        self.navigationPresentation = .flatModal
++    }
++
++    required public init(coder aDecoder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++}
+diff --git a/submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNotes.swift b/submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNotes.swift
+new file mode 100644
+index 00000000..47922831
+--- /dev/null
++++ b/submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNotes.swift
+@@ -0,0 +1,161 @@
++import Foundation
++import UIKit
++import SwiftSignalKit
++import Display
++import TelegramCore
++import TelegramPresentationData
++import AccountContext
++import ComponentFlow
++import TextFormat
++import AlertComponent
++import AlertMultilineInputFieldComponent
++
++/// Community Notes' English copy. A shipped version moves these into Localizable.strings.
++public enum CommunityNotesStrings {
++    public static let title = "Readers added context"
++    public static let ownTitle = "Your note"
++    public static let rate = "Rate it"
++    public static let ratedHelpful = "Rated helpful"
++    public static let shownToEveryone = "Shown to everyone"
++    public static let ratedSomewhat = "Rated somewhat helpful"
++    public static let ratedNotHelpful = "Rated not helpful"
++    public static func needsRatings(_ count: Int32, of required: Int32) -> String {
++        return "\(count) of \(required) ratings"
++    }
++    public static let shownFooter = "Readers wrote this note, and people who usually disagree rated it helpful. Telegram doesn't write or approve notes."
++    public static let topWriter = "Top writer"
++    public static func authorRecord(_ author: CommunityNoteMessageAttribute.Author) -> String {
++        return "\(author.noteCount) notes, \(author.helpfulPercent)% rated helpful."
++    }
++    public static let aliasExplanation = "Writers use an alias. Telegram never shows who is behind it, not even to the channel."
++    public static let authorNotes = "notes"
++    public static let authorHelpful = "rated helpful"
++    public static let authorSince = "writing since"
++    public static let pendingFooter = "Readers are rating your note. Everyone will see it once people with different points of view find it helpful."
++
++    public static let addContext = "Add Context"
++    public static let editNote = "Edit Your Note"
++    public static let rateNote = "Rate Context"
++    public static let composerText = "Is something missing or misleading? Explain it in plain words, and link a source people can check."
++    public static let composerPlaceholder = "Add context and a link to a source"
++    public static let submit = "Submit"
++    public static let withdraw = "Withdraw"
++
++    public static let ratingTitle = "Is this note helpful?"
++    public static let ratingHelpful = "Helpful"
++    public static let ratingSomewhat = "Somewhat"
++    public static let explainReadersTitle = "Written by readers"
++    public static let explainReadersText = "Anyone can add context to a channel post. Telegram doesn't write or approve notes."
++    public static let explainAgreeTitle = "Shown when views agree"
++    public static let explainAgreeText = "A note appears only when people who usually disagree both rate it helpful."
++    public static let explainSourcesTitle = "Backed by sources"
++    public static let explainSourcesText = "Notes link to a source, so anyone can check them."
++    public static let ratingNotHelpful = "Not helpful"
++
++    public static func ratedLabel(_ rating: CommunityNoteMessageAttribute.Rating) -> String? {
++        switch rating {
++        case .none:
++            return nil
++        case .helpful:
++            return ratedHelpful
++        case .somewhatHelpful:
++            return ratedSomewhat
++        case .notHelpful:
++            return ratedNotHelpful
++        }
++    }
++}
++
++/// Writes or edits your note on a channel post; an emptied edit withdraws it. Built like Add Fact Check.
++public func communityNoteComposerController(
++    context: AccountContext,
++    updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil,
++    value: String,
++    entities: [MessageTextEntity],
++    apply: @escaping (String, [MessageTextEntity]) -> Void
++) -> ViewController {
++    let presentationData = context.sharedContext.currentPresentationData.with { $0 }
++    let strings = presentationData.strings
++
++    let inputState = AlertMultilineInputFieldComponent.ExternalState()
++
++    let doneIsEnabled: Signal<Bool, NoError>
++    if !value.isEmpty {
++        doneIsEnabled = .single(true)
++    } else {
++        doneIsEnabled = inputState.valueSignal
++        |> map { value in
++            return !value.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
++        }
++    }
++
++    var presentImpl: ((ViewController) -> Void)?
++    var content: [AnyComponentWithIdentity<AlertComponentEnvironment>] = []
++    content.append(AnyComponentWithIdentity(
++        id: "title",
++        component: AnyComponent(
++            AlertTitleComponent(title: value.isEmpty ? CommunityNotesStrings.addContext : CommunityNotesStrings.editNote)
++        )
++    ))
++    content.append(AnyComponentWithIdentity(
++        id: "text",
++        component: AnyComponent(
++            AlertTextComponent(content: .plain(CommunityNotesStrings.composerText))
++        )
++    ))
++    content.append(AnyComponentWithIdentity(
++        id: "input",
++        component: AnyComponent(
++            AlertMultilineInputFieldComponent(
++                context: context,
++                initialValue: chatInputStateStringWithAppliedEntities(value, entities: entities),
++                placeholder: CommunityNotesStrings.composerPlaceholder,
++                characterLimit: 280,
++                formatMenuAvailability: .available([.bold, .italic]),
++                emptyLineHandling: .oneConsecutive,
++                isInitiallyFocused: true,
++                externalState: inputState,
++                present: { c in
++                    presentImpl?(c)
++                }
++            )
++        )
++    ))
++
++    let doneIsRemove: Signal<Bool, NoError>
++    if !value.isEmpty {
++        doneIsRemove = inputState.valueSignal
++        |> map { value in
++            return value.string.isEmpty
++        }
++        |> distinctUntilChanged
++    } else {
++        doneIsRemove = .single(false)
++    }
++
++    let actionsSignal: Signal<[AlertScreen.Action], NoError> = doneIsRemove
++    |> map { doneIsRemove in
++        var actions: [AlertScreen.Action] = []
++        actions.append(.init(title: strings.Common_Cancel))
++        actions.append(
++            .init(id: "done", title: doneIsRemove ? CommunityNotesStrings.withdraw : CommunityNotesStrings.submit, type: doneIsRemove ? .defaultDestructive : .default, action: {
++                let (text, entities) = inputState.textAndEntities
++                // Sources are the point of a note: links typed as plain text become links.
++                apply(text, generateTextEntities(text, enabledTypes: [.allUrl], currentEntities: entities))
++            }, isEnabled: doneIsEnabled)
++        )
++        return actions
++    }
++
++    let effectiveUpdatedPresentationData: (PresentationData, Signal<PresentationData, NoError>) = updatedPresentationData ?? (presentationData, context.sharedContext.presentationData)
++    let alertController = AlertScreen(
++        configuration: AlertScreen.Configuration(allowInputInset: true),
++        contentSignal: .single(content),
++        actionsSignal: actionsSignal,
++        updatedPresentationData: effectiveUpdatedPresentationData
++    )
++    presentImpl = { [weak alertController] c in
++        alertController?.present(c, in: .window(.root))
++    }
++    return alertController
++}
+diff --git a/submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNotesIcon.swift b/submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNotesIcon.swift
+new file mode 100644
+index 00000000..ce66aaea
+--- /dev/null
++++ b/submodules/TelegramUI/Components/CommunityNotes/Sources/CommunityNotesIcon.swift
+@@ -0,0 +1,321 @@
++import Foundation
++import UIKit
++
++/// Community Notes' mark: a message bubble with two lines of text and a pencil writing the second, in Telegram's own
++/// icon language. It is drawn on the geometry of Telegram's Message icon (the bubble: radius 3, the tail straight down
++/// and back on a diagonal) and Edit icon (the pencil: a blunt tip, a separate eraser cap), on their 24 × 24 grid.
++///
++/// The solid form: the bubble filled, its lines knocked out of it, the pencil lying in a channel knocked out of it.
++/// Every measure is in grid units, scaled to the side asked for, so the bot's picture and the sheet's header draw the
++/// same mark.
++public enum CommunityNotesIcon {
++    static let grid: CGFloat = 24.0
++    /// The width of the bubble's outline, as Telegram's line icons.
++    static let outline: CGFloat = 1.33
++    /// The width of a knocked-out line of text.
++    static let textLine: CGFloat = 1.55
++    /// The pencil's width, and the gap kept clear around it.
++    static let pencilWidth: CGFloat = 2.3
++    static let pencilGap: CGFloat = 1.15
++
++    static let firstLine = (from: CGPoint(x: 8.0, y: 9.4), to: CGPoint(x: 13.2, y: 9.4))
++    static let secondLine = (from: CGPoint(x: 8.0, y: 13.4), to: CGPoint(x: 10.4, y: 13.4))
++    /// Where the pencil writes: the end of the second line, with the gap.
++    static let pencilTip = CGPoint(x: 12.3, y: 13.4)
++
++    /// The bubble's outline, a centre line: stroked at `outline` and filled.
++    static func bubblePath() -> CGPath {
++        let left: CGFloat = 4.0, right: CGFloat = 20.0, top: CGFloat = 5.0, bottom: CGFloat = 18.0, radius: CGFloat = 3.0
++        let path = CGMutablePath()
++        path.move(to: CGPoint(x: left + radius, y: top))
++        path.addLine(to: CGPoint(x: right - radius, y: top))
++        path.addArc(tangent1End: CGPoint(x: right, y: top), tangent2End: CGPoint(x: right, y: top + radius), radius: radius)
++        path.addLine(to: CGPoint(x: right, y: bottom - radius))
++        path.addArc(tangent1End: CGPoint(x: right, y: bottom), tangent2End: CGPoint(x: right - radius, y: bottom), radius: radius)
++        // The tail: back on a diagonal to its point, straight up.
++        path.addLine(to: CGPoint(x: 12.3, y: bottom))
++        path.addLine(to: CGPoint(x: 8.0, y: 21.0))
++        path.addLine(to: CGPoint(x: 8.0, y: bottom))
++        path.addLine(to: CGPoint(x: left + radius, y: bottom))
++        path.addArc(tangent1End: CGPoint(x: left, y: bottom), tangent2End: CGPoint(x: left, y: bottom - radius), radius: radius)
++        path.addLine(to: CGPoint(x: left, y: top + radius))
++        path.addArc(tangent1End: CGPoint(x: left, y: top), tangent2End: CGPoint(x: left + radius, y: top), radius: radius)
++        path.closeSubpath()
++        return path
++    }
++
++    /// Lays the pencil's own frame (its tip at the origin, pointing along -x) over the grid: tip at `pencilTip`, the
++    /// pencil rising up and to the right at 45°, as in Edit.
++    static func pencilTransform(offset: CGPoint = .zero) -> CGAffineTransform {
++        return CGAffineTransform(translationX: pencilTip.x + offset.x, y: pencilTip.y + offset.y).rotated(by: -CGFloat.pi / 4.0)
++    }
++
++    /// The pencil, in its own frame: the body with its blunt tip, and the eraser cap apart from it.
++    static func pencilPath(offset: CGPoint = .zero) -> CGPath {
++        let h = pencilWidth / 2.0
++        let bodyStart: CGFloat = 1.77, bodyEnd: CGFloat = 12.3, capStart: CGFloat = 13.1, capEnd: CGFloat = 13.9
++        let path = CGMutablePath()
++        path.move(to: CGPoint(x: bodyStart, y: -h))
++        path.addLine(to: CGPoint(x: bodyEnd, y: -h))
++        path.addLine(to: CGPoint(x: bodyEnd, y: h))
++        path.addLine(to: CGPoint(x: bodyStart, y: h))
++        path.addQuadCurve(to: CGPoint(x: -0.05, y: 0.0), control: CGPoint(x: 0.55, y: h * 0.55))
++        path.addQuadCurve(to: CGPoint(x: bodyStart, y: -h), control: CGPoint(x: 0.55, y: -h * 0.55))
++        path.closeSubpath()
++        path.move(to: CGPoint(x: capStart, y: -h))
++        path.addLine(to: CGPoint(x: capEnd - h, y: -h))
++        path.addArc(center: CGPoint(x: capEnd - h, y: 0.0), radius: h, startAngle: -CGFloat.pi / 2.0, endAngle: CGFloat.pi / 2.0, clockwise: false)
++        path.addLine(to: CGPoint(x: capStart, y: h))
++        path.closeSubpath()
++        var transform = pencilTransform(offset: offset)
++        return path.copy(using: &transform) ?? path
++    }
++
++    /// The channel the pencil lies in: the pencil grown by `pencilGap` all round, one closed outline (so it can be an
++    /// even-odd hole in a mask).
++    static func pencilChannelPath(offset: CGPoint = .zero) -> CGPath {
++        let h = pencilWidth / 2.0 + pencilGap
++        let capCenter = 13.9 - pencilWidth / 2.0
++        let path = CGMutablePath()
++        path.move(to: CGPoint(x: 1.6, y: -h))
++        path.addLine(to: CGPoint(x: capCenter, y: -h))
++        path.addArc(center: CGPoint(x: capCenter, y: 0.0), radius: h, startAngle: -CGFloat.pi / 2.0, endAngle: CGFloat.pi / 2.0, clockwise: false)
++        path.addLine(to: CGPoint(x: 1.6, y: h))
++        path.addQuadCurve(to: CGPoint(x: -1.25, y: 0.0), control: CGPoint(x: -0.55, y: h * 0.62))
++        path.addQuadCurve(to: CGPoint(x: 1.6, y: -h), control: CGPoint(x: -0.55, y: -h * 0.62))
++        path.closeSubpath()
++        var transform = pencilTransform(offset: offset)
++        return path.copy(using: &transform) ?? path
++    }
++
++    /// A knocked-out line of text as a capsule outline, `fraction` of the way written from its left end; `nil` for no
++    /// line at all (a point, with the same path elements, so it animates into a line).
++    static func linePath(_ line: (from: CGPoint, to: CGPoint), fraction: CGFloat? = 1.0) -> CGPath {
++        guard let fraction else {
++            let rect = CGRect(x: line.from.x - 0.001, y: line.from.y - 0.001, width: 0.002, height: 0.002)
++            return CGPath(roundedRect: rect, cornerWidth: 0.0009, cornerHeight: 0.0009, transform: nil)
++        }
++        let r = textLine / 2.0
++        let length = max(0.02, (line.to.x - line.from.x) * fraction)
++        let rect = CGRect(x: line.from.x - r, y: line.from.y - r, width: length + r * 2.0, height: r * 2.0)
++        return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
++    }
++
++    /// The mark in one colour on a clear background, `side` points square.
++    public static func image(side: CGFloat, color: UIColor, scale: CGFloat = 0.0) -> UIImage {
++        return renderImage(side: side, scale: scale) { c in
++            draw(in: c, side: side, color: color)
++        }
++    }
++
++    /// Draws the mark at the context's origin, in a `side` square. Draws into a transparency layer, so the knock-outs
++    /// clear only the mark.
++    public static func draw(in c: CGContext, side: CGFloat, color: UIColor) {
++        drawBubble(in: c, side: side, color: color, knocksOutSecondLine: true, knocksOutChannel: true)
++        c.saveGState()
++        c.scaleBy(x: side / grid, y: side / grid)
++        c.setFillColor(color.cgColor)
++        c.addPath(pencilPath())
++        c.fillPath()
++        c.restoreGState()
++    }
++
++    /// The bubble with its first line knocked out, and optionally the second line and the pencil's channel.
++    static func drawBubble(in c: CGContext, side: CGFloat, color: UIColor, knocksOutSecondLine: Bool, knocksOutChannel: Bool) {
++        c.saveGState()
++        c.scaleBy(x: side / grid, y: side / grid)
++        c.beginTransparencyLayer(auxiliaryInfo: nil)
++        c.setFillColor(color.cgColor)
++        c.setStrokeColor(color.cgColor)
++        c.setLineWidth(outline)
++        c.setLineJoin(.round)
++        c.setLineCap(.round)
++        c.addPath(bubblePath())
++        c.drawPath(using: .fillStroke)
++        c.setBlendMode(.clear)
++        c.addPath(linePath(firstLine))
++        if knocksOutSecondLine {
++            c.addPath(linePath(secondLine))
++        }
++        c.fillPath()
++        if knocksOutChannel {
++            c.addPath(pencilChannelPath())
++            c.fillPath()
++        }
++        c.endTransparencyLayer()
++        c.restoreGState()
++    }
++
++    static func renderImage(side: CGFloat, scale: CGFloat, _ draw: (CGContext) -> Void) -> UIImage {
++        let format = UIGraphicsImageRendererFormat()
++        format.opaque = false
++        if scale > 0.0 {
++            format.scale = scale
++        }
++        return UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { context in
++            draw(context.cgContext)
++        }
++    }
++}
++
++/// The mark as live layers, so it can arrive: the bubble pops up, the pencil flies in to the start of the second
++/// line, then writes it, the line opening behind the tip and the channel moving with the pencil.
++final class CommunityNotesIconView: UIView {
++    /// Holds the bubble; its mask opens the second line.
++    private let bubbleContainer = UIView()
++    private let lineMask = CAShapeLayer()
++    /// The bubble with its first line knocked out; its mask is the pencil's channel.
++    private let bubbleView = UIImageView()
++    private let channelMask = CAShapeLayer()
++    private let pencilLayer = CAShapeLayer()
++    private var appliedSide: CGFloat?
++    private var appliedColor: UIColor?
++
++    /// How far left of its place the pencil starts writing: the second line's length, so the line's end keeps the
++    /// gap behind the tip all the way.
++    private static let writeDistance: CGFloat = CommunityNotesIcon.secondLine.to.x - CommunityNotesIcon.secondLine.from.x
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        self.isUserInteractionEnabled = false
++        self.lineMask.fillRule = .evenOdd
++        self.channelMask.fillRule = .evenOdd
++        self.bubbleContainer.layer.mask = self.lineMask
++        self.bubbleView.layer.mask = self.channelMask
++        self.bubbleContainer.addSubview(self.bubbleView)
++        self.addSubview(self.bubbleContainer)
++        self.layer.addSublayer(self.pencilLayer)
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    func update(side: CGFloat, color: UIColor) {
++        if self.appliedSide == side && self.appliedColor == color {
++            return
++        }
++        self.appliedSide = side
++        self.appliedColor = color
++        let bounds = CGRect(origin: .zero, size: CGSize(width: side, height: side))
++        self.bubbleContainer.frame = bounds
++        self.bubbleView.frame = bounds
++        self.bubbleView.image = CommunityNotesIcon.renderImage(side: side, scale: 0.0) { c in
++            CommunityNotesIcon.drawBubble(in: c, side: side, color: color, knocksOutSecondLine: false, knocksOutChannel: false)
++        }
++        self.lineMask.frame = bounds
++        self.channelMask.frame = bounds
++        self.pencilLayer.frame = bounds
++        self.pencilLayer.fillColor = color.cgColor
++        self.lineMask.path = self.lineMaskPath(fraction: 1.0)
++        self.channelMask.path = self.channelMaskPath(offset: .zero)
++        self.pencilLayer.path = self.scaled(CommunityNotesIcon.pencilPath())
++    }
++
++    private func scaled(_ path: CGPath) -> CGPath {
++        let scale = (self.appliedSide ?? CommunityNotesIcon.grid) / CommunityNotesIcon.grid
++        var transform = CGAffineTransform(scaleX: scale, y: scale)
++        return path.copy(using: &transform) ?? path
++    }
++
++    /// Everything but the second line, `fraction` of it written.
++    private func lineMaskPath(fraction: CGFloat?) -> CGPath {
++        let path = CGMutablePath()
++        path.addRect(CGRect(x: -12.0, y: -12.0, width: 48.0, height: 48.0))
++        path.addPath(CommunityNotesIcon.linePath(CommunityNotesIcon.secondLine, fraction: fraction))
++        return self.scaled(path)
++    }
++
++    /// Everything but the pencil's channel, the pencil `offset` grid units from its place.
++    private func channelMaskPath(offset: CGPoint) -> CGPath {
++        let path = CGMutablePath()
++        path.addRect(CGRect(x: -12.0, y: -12.0, width: 48.0, height: 48.0))
++        path.addPath(CommunityNotesIcon.pencilChannelPath(offset: offset))
++        return self.scaled(path)
++    }
++
++    /// The arrival, starting after `delay` seconds.
++    func animateIn(delay: Double) {
++        guard let side = self.appliedSide else {
++            return
++        }
++        let start = CACurrentMediaTime() + delay
++        let unit = side / CommunityNotesIcon.grid
++
++        func spring(_ keyPath: String, from: Any, to: Any, damping: CGFloat, stiffness: CGFloat, at: Double) -> CASpringAnimation {
++            let animation = CASpringAnimation(keyPath: keyPath)
++            animation.fromValue = from
++            animation.toValue = to
++            animation.mass = 1.0
++            animation.damping = damping
++            animation.stiffness = stiffness
++            animation.duration = animation.settlingDuration
++            animation.beginTime = at
++            animation.fillMode = .backwards
++            animation.isRemovedOnCompletion = true
++            return animation
++        }
++        func basic(_ keyPath: String, from: Any, to: Any, duration: Double, at: Double, timing: CAMediaTimingFunctionName = .easeInEaseOut) -> CABasicAnimation {
++            let animation = CABasicAnimation(keyPath: keyPath)
++            animation.fromValue = from
++            animation.toValue = to
++            animation.duration = duration
++            animation.beginTime = at
++            animation.timingFunction = CAMediaTimingFunction(name: timing)
++            animation.fillMode = .backwards
++            animation.isRemovedOnCompletion = true
++            return animation
++        }
++
++        // 1. The bubble pops up from its tail, overshooting a little.
++        let tail = CGPoint(x: 8.0 / CommunityNotesIcon.grid, y: 21.0 / CommunityNotesIcon.grid)
++        self.bubbleContainer.layer.anchorPoint = tail
++        self.bubbleContainer.layer.position = CGPoint(x: tail.x * side, y: tail.y * side)
++        self.bubbleContainer.layer.add(spring("transform.scale", from: 0.4, to: 1.0, damping: 13.0, stiffness: 260.0, at: start), forKey: "arrive")
++        self.bubbleContainer.layer.add(basic("opacity", from: 0.0, to: 1.0, duration: 0.15, at: start), forKey: "fade")
++
++        // 2. The pencil flies in from up and to the right, to the start of the second line, its channel with it.
++        // Before the flight, pencil and channel wait clear of the bubble.
++        let distance = CommunityNotesIconView.writeDistance
++        let flyAt = start + 0.16
++        let away = CGPoint(x: -distance + 10.0, y: -10.0)
++        let writeStart = CGPoint(x: -distance, y: 0.0)
++        func points(_ p: CGPoint) -> NSValue { NSValue(cgPoint: CGPoint(x: p.x * unit, y: p.y * unit)) }
++        let flyDuration = 0.24
++        let flyIn = basic("transform.translation", from: points(away), to: points(writeStart), duration: flyDuration, at: flyAt, timing: .easeOut)
++        flyIn.fillMode = .both
++        flyIn.isRemovedOnCompletion = false
++        self.pencilLayer.add(flyIn, forKey: "fly")
++        self.pencilLayer.add(basic("opacity", from: 0.0, to: 1.0, duration: 0.12, at: flyAt), forKey: "fade")
++        let channelFly = basic("path", from: self.channelMaskPath(offset: away), to: self.channelMaskPath(offset: writeStart), duration: flyDuration, at: flyAt, timing: .easeOut)
++        channelFly.fillMode = .both
++        channelFly.isRemovedOnCompletion = false
++        self.channelMask.add(channelFly, forKey: "fly")
++
++        // 3. As it lands it writes the second line: the pencil and its channel slide right, the line opening behind
++        // the tip. These take over from the flight's held end at `writeAt` (no backwards fill, or they would hide the
++        // flight). Until then the line is not there at all.
++        let writeAt = flyAt + flyDuration
++        let writeDuration = 0.32
++        let write = basic("transform.translation", from: points(writeStart), to: points(.zero), duration: writeDuration, at: writeAt)
++        write.fillMode = .removed
++        self.pencilLayer.add(write, forKey: "write")
++        let channelWrite = basic("path", from: self.channelMaskPath(offset: writeStart), to: self.channelMaskPath(offset: .zero), duration: writeDuration, at: writeAt)
++        channelWrite.fillMode = .removed
++        self.channelMask.add(channelWrite, forKey: "write")
++        let line = CAKeyframeAnimation(keyPath: "path")
++        line.values = [self.lineMaskPath(fraction: nil), self.lineMaskPath(fraction: 0.0), self.lineMaskPath(fraction: 1.0)]
++        line.keyTimes = [0.0, 0.02, 1.0]
++        line.timingFunctions = [CAMediaTimingFunction(name: .linear), CAMediaTimingFunction(name: .easeInEaseOut)]
++        line.duration = writeDuration
++        line.beginTime = writeAt
++        line.fillMode = .backwards
++        self.lineMask.add(line, forKey: "write")
++
++        // The flight's held end goes once the writing has taken over.
++        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.16 + flyDuration + 0.1) { [weak self] in
++            self?.pencilLayer.removeAnimation(forKey: "fly")
++            self?.channelMask.removeAnimation(forKey: "fly")
++        }
++    }
++}
+diff --git a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
+index 43adb0dd..f9a38cf9 100644
+--- a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
++++ b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
+@@ -41,6 +41,7 @@ import AdsInfoScreen
+ import AdsReportScreen
+ import WalletContext
+ import WalletSendScreen
++import CommunityNotes
+  
+ private struct MessageContextMenuData {
+     let starStatus: Bool?
+@@ -2083,6 +2084,44 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
+             }
+         }
+         
++        // Community Notes: any reader can add context to a channel post, and rate the notes others wrote.
++        if messages.count == 1, message.id.namespace == Namespaces.Message.Cloud, let channel = message.peers[message.id.peerId] as? TelegramChannel, case .broadcast = channel.info, message.factCheckAttribute == nil, !message.media.contains(where: { $0 is TelegramMediaAction || $0 is TelegramMediaGiveaway }) {
++            let messageId = message.id
++            let note = message.communityNoteAttribute
++            let isOthersNote = note.flatMap { !$0.isOwn } ?? false
++            let title: String
++            if isOthersNote {
++                title = CommunityNotesStrings.rateNote
++            } else if note != nil {
++                title = CommunityNotesStrings.editNote
++            } else {
++                title = CommunityNotesStrings.addContext
++            }
++            actions.append(.action(ContextMenuActionItem(text: title, icon: { theme in
++                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Groups"), color: theme.actionSheet.primaryTextColor)
++            }, action: { c, _ in
++                c?.dismiss(completion: {
++                    if isOthersNote {
++                        let controller = CommunityNoteRatingScreen(context: context, noteText: note?.text ?? "", author: note?.author, rate: { rating in
++                            let _ = context.engine.messages.rateCommunityNote(messageId: messageId, rating: rating).startStandalone()
++                        })
++                        controllerInteraction.navigationController()?.pushViewController(controller)
++                    } else {
++                        let controller = communityNoteComposerController(context: context, value: note?.text ?? "", entities: note?.entities ?? [], apply: { text, entities in
++                            // Brings the post into view once the note is on it, so its author sees the ratings come in
++                            // (a post low on screen keeps a new note below the bottom panel).
++                            let _ = context.engine.messages.addCommunityNote(messageId: messageId, text: text, entities: entities).startStandalone(completed: {
++                                Queue.mainQueue().after(0.35, {
++                                    controllerInteraction.navigateToMessageStandalone(messageId)
++                                })
++                            })
++                        })
++                        controllerInteraction.presentController(controller, nil)
++                    }
++                })
++            })))
++        }
++        
+         if isReplyThreadHead {
+             actions.append(.action(ContextMenuActionItem(text: chatPresentationInterfaceState.strings.Conversation_ViewInChannel, icon: { theme in
+                 return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/GoToMessage"), color: theme.actionSheet.primaryTextColor)
+-- 
+2.54.0 (Apple Git-157)
+
